@@ -1,30 +1,126 @@
-Investigate the repository at D:\Document\repo\ExcelKanban_Lite to extract high-signal facts for an AGENTS.md file. Do NOT write any files. Return your findings as structured notes.
+# ExcelKanban_Lite
 
-Read these sources in order of priority:
-1. README.md, any root manifests (package.json, pyproject.toml, setup.py, setup.cfg, Makefile, etc.)
-2. Build, test, lint, formatter, typecheck config
-3. CI workflows (.github/workflows/), pre-commit config, task runner config
-4. Existing instruction files (AGENTS.md, CLAUDE.md, .cursor/rules/, .cursorrules, .github/copilot-instructions.md)
-5. Repo-local OpenCode config (opencode.json, .kilo/ config)
-6. .gitattributes, .editorconfig, .gitignore
+Excel のタスク一覧を読み込み、ドラッグ&ドロップ可能なカンバンボードとして可視化するデスクトップアプリケーションです。PyWebView を介してローカル HTML を表示し、Excel ファイルの読み込み・編集・保存、データ検証（入力規則）の同期、ファイル変更の自動反映までを Python バックエンドで担います。
 
-Then inspect a small number of representative code files to understand:
-- Real entrypoints and package boundaries
-- How the system is wired together
-- Framework or toolchain quirks
-- Testing setup and how to run tests
-- Any code generation, migrations, or build artifacts
+タスクは **カンバン／リスト／タイムライン／カレンダー** の 4 画面で閲覧・編集でき、いずれの画面からでも Excel 側の候補値やフィルター機能を共通で利用できます。
 
-Return:
-1. Exact developer commands (run, test, lint, format, typecheck, build) — especially non-obvious ones
-2. Required command order if it matters
-3. Monorepo/multi-package boundaries and directory ownership
-4. Real app/library entrypoints
-5. Framework or toolchain quirks
-6. Repo-specific style or workflow conventions
-7. Testing quirks (fixtures, prerequisites, flaky suites)
-8. Important constraints from existing instruction files
-9. Line ending / encoding conventions
-10. Any other high-signal facts an agent would likely miss without help <environment_details>
-Current time = 2026-05-21T19:54:38+09:00
-Working directory: D:\Document\repo\ExcelKanban_Lite
+## ディレクトリ構成
+
+```text
+ExcelKanban_Lite/
+├─ backend/              # Python バックエンド（Excel I/O・ファイル監視・起動ダイアログ・JS API）
+├─ data/                 # サンプルデータ案内および Excel ファイル配置用ディレクトリ
+├─ frontend/
+│  ├─ pages/             # HTML ページ（カンバン／リスト／タイムライン／カレンダー）
+│  ├─ scripts/           # フロントエンドの JavaScript
+│  └─ styles/            # 各画面のスタイルシート
+├─ tests/                # ユニットテスト
+├─ requirements.txt      # Python 依存パッケージ一覧
+├─ LICENSE
+└─ README.md
+```
+
+## 主な画面と機能
+
+### カンバンボード (`frontend/pages/index.html`)
+- Excel の各行をカードとして表示し、ステータス列ごとに整理。
+- カードのドラッグ&ドロップによるステータス移動や、モーダルからの追加／編集／削除を即時反映。
+- 担当者／大分類・中分類／複数ステータス／キーワード／期限（範囲・以前・以後）でのフィルタリングとフィルタープリセットの保存・呼び出しに対応。
+- 期限切れ・期限間近タスクの件数バッジとトースト通知をツールバーに表示し、カードにもハイライトを付与。
+- 担当者別のカード件数／ステータス内訳／期限警告をまとめた「担当者別サマリー」を表示し、担当者フィルターと連動。
+- Excel のデータ検証（プルダウン）設定を読み取り、ステータスや優先度などの候補を同期。入力規則編集モーダルから候補値を更新すると Excel 側の検証ルールも上書きされます。
+
+### リストビュー (`frontend/pages/list.html`)
+- すべてのタスクをテーブル形式で俯瞰し、列ヘッダーのクリックで複数列ソート（昇順／降順／リセット）を切り替え可能。
+- 大分類／中分類ごとのグルーピング行と件数表示で階層構造を把握しやすく、ダブルクリックで編集モーダルを開けます。
+- 列幅のドラッグ調整とブラウザ側へのレイアウト保存に対応。
+- 期限バッジ・優先度ピル・担当者別サマリー・フィルター UI はカンバンと共通でリアルタイムに同期。
+
+### タイムラインビュー (`frontend/pages/timeline.html`)
+- 担当者単位でタスクを縦軸に、日付を横軸に並べた簡易ガントチャート風表示。表示期間外や期限未設定のタスクは「バックログ」欄に整理。
+- 表示期間の自由入力に加え、「前週」「今週」「翌週」のワンクリック切り替えに対応。
+- 担当者フィルター、ステータス凡例、稼働サマリーで担当者ごとの負荷状況を可視化。ダブルクリックでタスク編集モーダルを呼び出せます。
+
+### カレンダービュー (`frontend/pages/calendar.html`)
+- タスクの期限を月間カレンダー形式で表示。前月／翌月ボタンおよび月選択ピッカーで表示月を切り替え可能。
+- 日付セルへのドラッグ&ドロップでタスクの期限を直感的に変更できます。
+- 期限未設定のタスクは「バックログ」エリアに一覧表示され、カレンダーへのドラッグで期限設定、バックログへのドロップで期限解除が可能。
+- カレンダー表示用のフィルタープリセット保存・呼び出しに対応。
+
+### Excel 連携とリアルタイム更新
+- 標準列は `ステータス / 大分類 / 中分類 / タスク / 担当者 / 優先度 / 期限 / 備考`。不足列は初回読込時に自動追加されます（行の安定追跡のため、非表示の管理列 `__kanban_id` を内部利用します）。
+- 保存時に Excel のデータ検証を上書きし、ステータスやカテゴリ候補を同期。保存ごとにタイムスタンプ付きバックアップ（`{ファイル名}.bak_YYYYMMDD_HHMMSS.xlsx`、最大 10 世代保持）を同ディレクトリへ自動生成します。
+- watchdog によるファイル監視で、Excel を外部で更新するとアプリへ自動反映されます（ネットワークドライブ向けのポーリング監視モードにも対応）。
+
+## 動作環境
+
+| 項目 | 内容 |
+| ---- | ---- |
+| OS | Windows / macOS / Linux（PyWebView が動作する環境） |
+| Python | 3.10 以上 |
+| Excel | 任意の `.xlsx` ファイル（既定パス: `./data/task.xlsx`） |
+
+### 依存パッケージのインストール
+
+```bash
+pip install -r requirements.txt
+```
+
+※ Windows で WebView2 ランタイムが未導入の場合は [Microsoft Edge WebView2](https://developer.microsoft.com/microsoft-edge/webview2/#download-section) のインストールが必要になることがあります。
+
+## 実行方法
+
+1. 依存パッケージをインストールした Python 環境を用意します。
+2. 対象の Excel ファイル（例: `data/task.xlsx`）を用意します。列構成の詳細は [data/README.md](./data/README.md) を参照してください。
+3. 次のコマンドでアプリを起動します。
+
+```bash
+python backend/backend.py
+```
+
+既定では起動時に Tkinter のオプション設定ダイアログが開き、Excel ファイルやシート名、監視設定を指定して起動できます（設定は `backend/ExecOption.json` に保存されます）。
+
+ダイアログを表示せずコマンドライン引数で直接起動する場合は `--no-gui` を指定します。
+
+```bash
+python backend/backend.py --no-gui --excel ./data/task.xlsx --html ./frontend/pages/index.html
+```
+
+PyWebView ウィンドウが開き、カンバンボードが表示されます。ツールバーの「保存」で Excel へ書き戻し、「再読込」で Excel から最新状態を再読み込みします。
+
+### コマンドライン引数
+
+| 引数 | 既定値 | 説明 |
+| ---- | ------ | ---- |
+| `--excel` | `./data/task.xlsx` | 読み込む Excel ファイルのパス |
+| `--sheet` | なし | 読み込むシート名（未指定時は先頭シート） |
+| `--html` | `./frontend/pages/index.html` | 表示するフロントエンド HTML のパス |
+| `--title` | `タスク・ボード` | ウィンドウタイトル |
+| `--width` | `1280` | ウィンドウ幅（ピクセル） |
+| `--height` | `800` | ウィンドウ高さ（ピクセル） |
+| `--debug` | `False` | PyWebView のデバッグモードを有効化（開発時向け） |
+| `--no-watch` | `False` | Excel ファイルの変更監視を無効化 |
+| `--watch-polling` | `False` | ファイル監視に `PollingObserver` を利用（ネットワークドライブ向け） |
+| `--watch-interval` | `1.0` | `PollingObserver` 利用時のポーリング間隔（秒） |
+| `--watch-debounce` | `2.0` | アプリ自身の保存直後に発生するイベントを無視する猶予時間（秒） |
+| `--config` | `backend/ExecOption.json` | 起動オプションを保存する設定ファイルのパス |
+| `--no-gui` | `False` | Tkinter の起動設定ダイアログを表示せず、引数・保存設定で直接起動 |
+
+### Excel ファイルの自動監視
+
+- バックエンドは [watchdog](https://pypi.org/project/watchdog/) を利用して Excel ファイルの変更を監視し、外部での保存を検知すると自動で再読み込みして画面へ反映します。
+- 監視が不要な場合は `--no-watch` を指定してください。ネットワークドライブなど OS のファイルイベントが発火しにくい環境では `--watch-polling`（必要に応じて `--watch-interval`）でポーリング監視へ切り替えられます。
+- アプリ自身の保存直後に発生する監視イベントは `--watch-debounce` で指定した秒数だけ無視されるため、無限ループで再読み込みされることはありません。
+
+## 開発・テスト向けヒント
+
+- `frontend/pages/` 配下の HTML ファイルをブラウザで直接開くとモックデータが表示され、PyWebView なしでも UI の動作確認ができます。
+- テストの実行にはプロジェクトルートで以下を実行してください。
+
+```bash
+python -m pytest tests/
+```
+
+## ライセンス
+
+このリポジトリは [MIT License](./LICENSE) の下で公開されています。
