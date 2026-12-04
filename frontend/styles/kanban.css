@@ -9,21 +9,50 @@ body.page-kanban {
   --border: rgba(255, 255, 255, 0.08);
 }
 
+/*
+ * ステータス列は常に 1 行に並べる。ウィンドウが狭い場合は折り返さず横スクロールにする
+ * (以前は auto-fill グリッドだったため、幅が足りないと列が下段に回り込んでいた)。
+ */
 .board {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: stretch;
   gap: 16px;
   padding: 16px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scroll-snap-type: x proximity;
+  /*
+   * ボードはビューポートの高さに収め、列ごとに縦スクロールさせる。
+   * こうしないと列が長いときに横スクロールバーがページ最下部に行き、操作できなくなる。
+   */
+  height: calc(100vh - 16px);
+  height: calc(100dvh - 16px);
+  min-height: 320px;
+  box-sizing: border-box;
+}
+
+.board-empty {
+  flex: 1;
+  padding: 32px;
+  text-align: center;
+  color: var(--muted);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
 }
 
 .column {
+  flex: 1 0 var(--kanban-column-min, 260px);
+  min-width: var(--kanban-column-min, 260px);
+  max-width: var(--kanban-column-max, 480px);
+  scroll-snap-align: start;
   display: flex;
   flex-direction: column;
   background: linear-gradient(180deg, rgba(255, 255, 255, 0.04), rgba(255, 255, 255, 0.02));
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: var(--radius);
   box-shadow: var(--shadow);
-  min-height: 220px;
+  min-height: 0;
   overflow: hidden;
 }
 
@@ -38,11 +67,17 @@ body.page-kanban {
 
 .column-title {
   font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .column-count {
   color: var(--muted);
   font-size: 12px;
+  flex-shrink: 0;
+  margin-left: 8px;
 }
 
 .column-body {
@@ -50,21 +85,23 @@ body.page-kanban {
   gap: 10px;
   display: flex;
   flex-direction: column;
-  min-height: 150px;
+  min-height: 0;
   flex: 1;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .dropzone {
   border: 2px dashed transparent;
   border-radius: 12px;
   padding: 12px;
-  min-height: 180px;
+  min-height: 120px;
   display: flex;
   flex-direction: column;
   gap: 10px;
   transition: border-color 0.15s ease, background 0.15s ease;
   box-sizing: border-box;
-  flex: 1;
+  flex: 1 0 auto;
 }
 
 .dropzone.dragover {
@@ -73,6 +110,7 @@ body.page-kanban {
 }
 
 .card {
+  flex-shrink: 0;
   background: linear-gradient(180deg, #111827, #0d1424);
   border: 1px solid rgba(255, 255, 255, 0.06);
   border-radius: 12px;
@@ -95,10 +133,13 @@ body.page-kanban {
 .card-no {
   font-size: 12px;
   color: var(--muted);
+  flex-shrink: 0;
 }
 
 .card-title {
   font-weight: 600;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .card-category {
@@ -180,6 +221,17 @@ body.page-kanban {
   font-size: 12px;
   color: var(--muted);
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 9em;
+  overflow: hidden;
+}
+
+.card-notes:empty {
+  display: none;
+}
+
+.card.is-dragging {
+  opacity: 0.45;
 }
 
 .card.due-warning {
@@ -428,8 +480,12 @@ body.page-kanban {
 
 @media (max-width: 720px) {
   .board {
-    grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+    --kanban-column-min: min(240px, 82vw);
     padding: 12px;
     gap: 12px;
+  }
+
+  .dropzone {
+    padding: 8px;
   }
 }

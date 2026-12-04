@@ -7,13 +7,25 @@ from typing import Any, Dict, List
 from .task_store import TaskStore
 
 
-def push_excel_update(window, store: TaskStore):
-    payload = {
-        "tasks": store.get_tasks(),
-        "statuses": store.get_statuses(),
-        "validations": store.get_validations(),
-    }
-    json_payload = json.dumps(payload, ensure_ascii=False)
+def _parse(payload: Any) -> Any:
+    return json.loads(payload) if isinstance(payload, str) else payload
+
+
+def _task_key(value: Any) -> Any:
+    """画面から渡されたタスク指定 (No または行 ID) を正規化する。"""
+    if isinstance(value, dict):
+        value = value.get("id") or value.get("No")
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return value
+
+
+def push_excel_update(window, store: TaskStore, extra: Dict[str, Any] | None = None):
+    payload = store.get_state_snapshot()
+    payload["source"] = "external"
+    if extra:
+        payload.update(extra)
+    json_payload = json.dumps(payload, ensure_ascii=False, default=str)
     script = (
         "if (window.__kanban_receive_update) {"
         f" window.__kanban_receive_update({json_payload});"
@@ -42,8 +54,7 @@ class JsApi:
         return self.store.get_state_snapshot()
 
     def update_validations(self, payload: Any) -> Dict[str, Any]:
-        data = json.loads(payload) if isinstance(payload, str) else payload
-        self.store.set_validations(data or {})
+        self.store.set_validations(_parse(payload) or {})
         return {
             "ok": True,
             "validations": self.store.get_validations(),
@@ -51,27 +62,43 @@ class JsApi:
         }
 
     def add_task(self, payload: Any) -> Dict[str, Any]:
-        data = json.loads(payload) if isinstance(payload, str) else payload
-        return self.store.add_task(data)
+        return self.store.add_task(_parse(payload))
 
     def update_task(self, no_value: Any, patch: Any) -> Dict[str, Any]:
-        patch_data = json.loads(patch) if isinstance(patch, str) else patch
-        return self.store.update_task(int(no_value), patch_data)
+        return self.store.update_task(_task_key(no_value), _parse(patch))
 
     def move_task(self, no_value: Any, new_status: str) -> Dict[str, Any]:
-        return self.store.move_task(int(no_value), new_status)
+        return self.store.move_task(_task_key(no_value), new_status)
 
     def delete_task(self, no_value: Any) -> bool:
-        return self.store.delete_task(int(no_value))
+        return self.store.delete_task(_task_key(no_value))
 
-    def save_excel(self) -> str:
-        return self.store.save_excel()
+    def has_unsaved_changes(self) -> bool:
+        return self.store.has_unsaved_changes()
+
+    def save_excel(self) -> Dict[str, Any]:
+        """保存し、他ユーザーの変更をマージした最新状態も合わせて返す。"""
+        info = self.store.save_excel_detailed()
+        snapshot = self.store.get_state_snapshot()
+        snapshot.update(info)
+        return snapshot
 
     def reload_from_excel(self) -> Dict[str, Any]:
-        self.store.load_excel()
-        return {
-            "ok": True,
-            "tasks": self.store.get_tasks(),
-            "statuses": self.store.get_statuses(),
-            "validations": self.store.get_validations(),
-        }
+        conflicts = self.store.load_excel()
+        snapshot = self.store.get_state_snapshot()
+        snapshot["ok"] = True
+        snapshot["conflicts"] = conflicts or []
+        return snapshot
+
+    def find_conflict_copies(self) -> List[str]:
+        return [str(p) for p in self.store.find_conflict_copies()]
+
+    def merge_conflict_copies(self, paths: Any = None) -> Dict[str, Any]:
+        info = self.store.merge_conflict_copies(_parse(paths) or None)
+        snapshot = self.store.get_state_snapshot()
+        snapshot.update(info)
+        return snapshot
+
+    def ignore_conflict_copies(self, paths: Any) -> bool:
+        self.store.ignore_conflict_copies(_parse(paths) or [])
+        return True

@@ -20,18 +20,43 @@
 
     const resolveApi = getSafeApi(apiAccessor);
 
+    let saving = false;
+
     async function handleSaveToExcel() {
       const api = resolveApi();
       if (!api || typeof api.save_excel !== 'function') {
         alert('保存機能が利用できません。');
         return;
       }
+      if (saving) return; // 連打・Ctrl+S 連続での二重保存を防ぐ
+      saving = true;
+      const runtime = global.TaskAppRuntime || {};
+      const notify = runtime.notify || ((msg) => alert(msg));
       try {
+        global.showLoading?.('保存中');
         const result = await api.save_excel();
-        const message = result ? `Excelへ保存しました\n${result}` : 'Excelへ保存しました';
-        alert(message);
+        const info = result && typeof result === 'object' ? result : { path: result };
+        const conflictText = runtime.formatConflicts?.(info.conflicts) || '';
+        const remoteChanges = Number(info.remoteChanges) || 0;
+        let message = 'Excel へ保存しました';
+        if (remoteChanges > 0) {
+          message += `（他のユーザーの変更 ${remoteChanges} 件をマージ）`;
+        }
+        if (conflictText) {
+          notify(`${message}\n同じ項目が同時に変更されていたため、こちらの値を採用しました:\n${conflictText}`, 'warning', 12000);
+        } else {
+          notify(message, 'success');
+        }
+        if (typeof info === 'object' && Array.isArray(info.tasks)) {
+          // マージ結果を画面に反映する
+          runtime.receiveUpdate?.({ ...info, source: 'save' });
+        }
+        runtime.setDirty?.(Boolean(info.dirty));
       } catch (err) {
-        alert('保存に失敗: ' + (err?.message || err));
+        notify('保存に失敗しました: ' + (err?.message || err), 'error', 10000);
+      } finally {
+        saving = false;
+        global.hideLoading?.();
       }
     }
 
@@ -49,12 +74,15 @@
             console.warn('[excelSync] onBeforeReload failed:', err);
           }
         }
+        global.showLoading?.('再読込中');
         const payload = await api.reload_from_excel();
         if (typeof onAfterReload === 'function') {
           await onAfterReload(payload);
         }
       } catch (err) {
         alert('再読込に失敗: ' + (err?.message || err));
+      } finally {
+        global.hideLoading?.();
       }
     }
 

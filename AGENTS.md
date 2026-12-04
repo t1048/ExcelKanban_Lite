@@ -43,7 +43,11 @@
 - `backend/backend.py` must not import from `.main` at module level without `sys.path` manipulation — when run as `python backend/backend.py`, Python resolves `backend` to the file itself. The wrapper adds `repo_root` to `sys.path` before importing the package.
 - `ExecOption.json` (launch options cache) is stored next to `backend/main.py`, i.e. inside the `backend/` directory.
 - Excel **must** contain (or will auto-create) these columns: `ステータス`, `大分類`, `中分類`, `タスク`, `担当者`, `優先度`, `期限`, `備考`. A hidden meta column `__kanban_id` is used for stable row tracking across reloads.
-- Backups are written next to the target Excel file: `{stem}.bak_YYYYMMDD_HHMMSS.xlsx`. Max 10 backups, rotated by mtime.
+- Backups are written next to the target Excel file: `{stem}.bak_YYYYMMDD_HHMMSS.xlsx`. Max 10 backups, rotated by mtime. The backup is the file **before** it is overwritten.
+- Multi-user safety (shared / cloud folders): `TaskStore` keeps a "base" snapshot (last synced Excel content) and does a cell-level 3-way merge (base / local / current file) on every save and on every external reload. Local wins on same-cell conflicts and the conflict is reported to the UI. Do not reintroduce "write the in-memory DataFrame over the file" logic.
+- `load_excel()` must never create the file after the first load (cloud sync can remove it temporarily). Saving uses `{name}.kanban.lock` + temp file + `os.replace`.
+- Task `No` is a per-session stable number keyed by `__kanban_id` (not the row position), so frontend references stay valid across reloads/deletes. Tasks also carry `id`; the API accepts either.
+- `backend/gui_dialog.py` imports tkinter lazily so the package (and tests) import without tkinter.
 - Python 3.10+ required (`str \| None` annotations).
 - `.kilo/package.json` is for the KiloCode editor plugin, not the app runtime.
 - `ExcelKanban_Lite.bat` references a hard-coded Miniconda path and has encoding issues; treat as user-local helper, not a supported build script.

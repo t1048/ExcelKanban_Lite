@@ -86,7 +86,9 @@
         備考: idx % 2 === 0 ? 'モックデータ' : ''
       };
     });
-    const tasks = [...sampleTasks];
+    // No はバックエンドと同様にセッション中は不変 (削除しても他タスクの番号はずれない)
+    let nextNo = 1;
+    const tasks = sampleTasks.map(task => ({ ...task, __no: nextNo++ }));
     let validations = {
       'ステータス': Array.from(statusSet),
       '大分類': Array.from(new Set(majorCategories)),
@@ -94,7 +96,6 @@
       '優先度': [...PRIORITY_DEFAULT_OPTIONS]
     };
 
-    const cloneTask = (task) => ({ ...task });
 
     const sanitizeStatus = (status) => {
       const text = String(status ?? '').trim();
@@ -139,11 +140,16 @@
       };
     };
 
-    const withSequentialNo = () => tasks.map((task, idx) => ({ ...cloneTask(task), No: idx + 1 }));
+    const toPublic = (task) => {
+      const { __no, ...rest } = task;
+      return { ...rest, No: __no, id: `mock-${__no}` };
+    };
+    const withSequentialNo = () => tasks.map(toPublic);
 
     const locateTask = (no) => {
-      const idx = Number(no) - 1;
-      if (!Number.isInteger(idx) || idx < 0 || idx >= tasks.length) {
+      const key = String(no ?? '').replace(/^mock-/, '');
+      const idx = tasks.findIndex(task => String(task.__no) === key);
+      if (idx < 0) {
         return null;
       }
       return { index: idx, record: tasks[idx] };
@@ -200,16 +206,16 @@
         return { ok: true, validations: { ...updated }, statuses: Array.from(statusSet) };
       },
       async add_task(payload) {
-        const record = normalizeTask(payload);
+        const record = { ...normalizeTask(payload), __no: nextNo++ };
         tasks.push(record);
-        return { ...cloneTask(record), No: tasks.length };
+        return toPublic(record);
       },
       async update_task(no, payload) {
         const located = locateTask(no);
         if (!located) throw new Error('指定したタスクが見つかりません');
-        const updated = normalizeTask({ ...located.record, ...payload });
+        const updated = { ...normalizeTask({ ...located.record, ...payload }), __no: located.record.__no };
         tasks[located.index] = updated;
-        return { ...cloneTask(updated), No: located.index + 1 };
+        return toPublic(updated);
       },
       async delete_task(no) {
         const located = locateTask(no);
@@ -221,7 +227,16 @@
         return this.update_task(no, { ステータス: status });
       },
       async save_excel() {
-        return 'mock://task.xlsx';
+        return {
+          ok: true,
+          path: 'mock://task.xlsx',
+          conflicts: [],
+          remoteChanges: 0,
+          dirty: false,
+          tasks: withSequentialNo(),
+          statuses: Array.from(statusSet),
+          validations: { ...validations },
+        };
       },
       async reload_from_excel() {
         return {
@@ -984,16 +999,17 @@
     return _toastEl;
   }
 
-  global.showToast = function (message, type) {
+  global.showToast = function (message, type, duration) {
     var el = ensureToast();
     if (_toastTimer) { clearTimeout(_toastTimer); _toastTimer = null; }
     el.textContent = message || '';
     el.className = 'app-toast app-toast--' + (type || 'info');
     el.hidden = false;
+    var ms = Number(duration) > 0 ? Number(duration) : 3000;
     _toastTimer = setTimeout(function () {
       el.hidden = true;
       _toastTimer = null;
-    }, 3000);
+    }, ms);
   };
 
   var _loadingEl = null;

@@ -250,11 +250,41 @@ async function init(force = false) {
 /* ===================== レンダリング ===================== */
 function renderBoard() {
   const board = document.getElementById('board');
+  if (!board) return;
+
+  // 再描画 (外部更新の取り込み等) でスクロール位置が先頭に戻らないよう保存しておく
+  const prevScrollLeft = board.scrollLeft;
+  const prevColumnScroll = new Map();
+  board.querySelectorAll('.column').forEach(col => {
+    const body = col.querySelector('.column-body');
+    if (body) prevColumnScroll.set(col.dataset.status, body.scrollTop);
+  });
+
   board.innerHTML = '';
 
-  const FILTERED = getFilteredTasks();  // ← 追加
+  const FILTERED = getFilteredTasks();
+  const statusList = Array.isArray(STATUSES) ? STATUSES : [];
 
-  STATUSES.forEach(status => {
+  // ステータス一覧に無いステータスのタスクが「どの列にも出ない」ことを防ぐ
+  const knownStatuses = new Set(statusList);
+  const orphanStatuses = [];
+  FILTERED.forEach(t => {
+    const label = normalizeStatusLabel(t.ステータス);
+    if (!knownStatuses.has(label)) {
+      knownStatuses.add(label);
+      orphanStatuses.push(label);
+    }
+  });
+  const columns = statusList.concat(orphanStatuses);
+
+  if (columns.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'board-empty';
+    empty.textContent = 'ステータスがありません。「入力規則」からステータスを追加してください。';
+    board.appendChild(empty);
+  }
+
+  columns.forEach(status => {
     const columnTasks = FILTERED.filter(t => normalizeStatusLabel(t.ステータス) === status);
     if (status === UNSET_STATUS_LABEL && columnTasks.length === 0) {
       return;
@@ -282,7 +312,9 @@ function renderBoard() {
     const drop = document.createElement('div');
     drop.className = 'dropzone';
     drop.addEventListener('dragover', e => { e.preventDefault(); drop.classList.add('dragover'); });
-    drop.addEventListener('dragleave', () => drop.classList.remove('dragover'));
+    drop.addEventListener('dragleave', (e) => {
+      if (!drop.contains(e.relatedTarget)) drop.classList.remove('dragover');
+    });
     drop.addEventListener('drop', e => onDropCard(e, status, drop));
 
     // ↓ 絞り込み済みから、その列のカードを描画
@@ -296,7 +328,12 @@ function renderBoard() {
     col.appendChild(header);
     col.appendChild(body);
     board.appendChild(col);
+    if (prevColumnScroll.has(status)) {
+      body.scrollTop = prevColumnScroll.get(status);
+    }
   });
+
+  board.scrollLeft = prevScrollLeft;
 
   if (headerController && typeof headerController.updateDueSummary === 'function') {
     headerController.updateDueSummary(FILTERED);
@@ -448,7 +485,12 @@ function renderCard(task) {
 
   el.addEventListener('dragstart', e => {
     e.dataTransfer.setData('text/plain', String(task.No));
-    e.dataTransfer.dropEffect = 'move';
+    e.dataTransfer.effectAllowed = 'move';
+    el.classList.add('is-dragging');
+  });
+  el.addEventListener('dragend', () => {
+    el.classList.remove('is-dragging');
+    document.querySelectorAll('.dropzone.dragover').forEach(z => z.classList.remove('dragover'));
   });
 
   el.addEventListener('dblclick', () => openEdit(task.No));
@@ -528,18 +570,51 @@ async function onDropCard(e, newStatus, dropzone) {
   e.preventDefault();
   dropzone.classList.remove('dragover');
   const no = parseInt(e.dataTransfer.getData('text/plain'), 10);
-  if (!no) return;
+  if (!Number.isFinite(no) || no <= 0) return;
+  const idx = TASKS.findIndex(t => t.No === no);
+  if (idx < 0) return;
+  const nextStatus = denormalizeStatusLabel(newStatus);
+  if (normalizeStatusLabel(TASKS[idx].ステータス) === newStatus) return;
 
   try {
-    const nextStatus = denormalizeStatusLabel(newStatus);
-    await api.move_task(no, nextStatus);
-    const idx = TASKS.findIndex(t => t.No === no);
-    if (idx >= 0) TASKS[idx].ステータス = nextStatus;
+    const updated = await api.move_task(no, nextStatus);
+    const current = TASKS.findIndex(t => t.No === no);
+    if (current >= 0) {
+      const sanitized = updated && typeof updated === 'object'
+        ? sanitizeTaskRecord(updated, current)
+        : null;
+      TASKS[current] = sanitized || { ...TASKS[current], ステータス: nextStatus };
+    }
+    filterController?.updateData({
+      tasks: TASKS,
+      statuses: STATUSES,
+      validations: VALIDATIONS,
+      preserveStatusSelection: true,
+    });
     renderBoard();
   } catch (err) {
     alert('移動に失敗しました: ' + (err?.message || err));
   }
 }
+
+/* ドラッグ中にボード端へ近づいたら横スクロールする */
+(function setupBoardHorizontalAutoScroll() {
+  const board = document.getElementById('board');
+  if (!board) return;
+  const EDGE = 80;
+  const MAX_STEP = 28;
+  board.addEventListener('dragover', (e) => {
+    const rect = board.getBoundingClientRect();
+    const x = e.clientX;
+    if (x < rect.left + EDGE) {
+      const ratio = 1 - Math.max(0, x - rect.left) / EDGE;
+      board.scrollLeft -= Math.ceil(MAX_STEP * ratio);
+    } else if (x > rect.right - EDGE) {
+      const ratio = 1 - Math.max(0, rect.right - x) / EDGE;
+      board.scrollLeft += Math.ceil(MAX_STEP * ratio);
+    }
+  });
+})();
 
 /* ===================== ツールバー ===================== */
 function handleSaveToExcel() {
@@ -738,8 +813,7 @@ function openModal(task, { mode }) {
           TASKS = sanitizeTaskList(await api.get_tasks());
         } else {
           const remaining = TASKS
-            .filter(x => x.No !== CURRENT_EDIT)
-            .map((task, idx) => ({ ...task, No: idx + 1 }));
+            .filter(x => x.No !== CURRENT_EDIT);
           TASKS = sanitizeTaskList(remaining);
         }
         CURRENT_EDIT = null;

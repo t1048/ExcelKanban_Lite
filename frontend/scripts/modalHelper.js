@@ -131,8 +131,7 @@
               getDataRefs().tasks = sanitizeTaskList(await api.get_tasks());
             } else {
               const remaining = tasks
-                .filter(x => x.No !== CURRENT_EDIT)
-                .map((record, idx) => ({ ...record, No: idx + 1 }));
+                .filter(x => x.No !== CURRENT_EDIT);
               getDataRefs().tasks = sanitizeTaskList(remaining);
             }
             CURRENT_EDIT = null;

@@ -200,21 +200,30 @@ body.page-kanban {
   margin: 0 0 8px;
 }
 
-.filter {
+.filter,
+.filter-preset {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  min-width: 160px;
+  min-width: min(160px, 100%);
+  max-width: 100%;
 }
 
-.filter label {
+/* インライン指定の min-width (260px / 320px) が狭い画面ではみ出さないようにする */
+.filters-bar > .filter {
+  min-width: min(var(--filter-min, 160px), 100%);
+}
+
+.filter label,
+.filter-preset > label {
   font-size: 12px;
   color: var(--muted);
 }
 
 .filter select,
 .filter input[type="date"],
-.filter input[type="text"] {
+.filter input[type="text"],
+.filter-preset select {
   background: rgba(15, 23, 42, 0.9);
   color: var(--text);
   border: 1px solid rgba(148, 163, 184, 0.4);
@@ -243,7 +252,14 @@ body.page-kanban {
 .filters-actions {
   margin-left: auto;
   display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
   gap: 8px;
+  max-width: 100%;
+}
+
+.filters-toggle {
+  display: none;
 }
 
 .footer-hint {
@@ -397,6 +413,18 @@ body.page-kanban {
   .filters-bar {
     padding: 12px 12px 0;
   }
+
+  .filters-toggle {
+    display: inline-flex;
+  }
+
+  .filters-bar:not(.is-expanded) > :not(.filters-toggle) {
+    display: none;
+  }
+
+  .filters-actions {
+    margin-left: 0;
+  }
 }
 
 .app-toast {
@@ -413,6 +441,9 @@ body.page-kanban {
   box-shadow: var(--shadow);
   color: var(--text);
   pointer-events: none;
+  white-space: pre-line;
+  max-width: min(680px, 92vw);
+  line-height: 1.5;
   backdrop-filter: blur(8px);
 }
 
@@ -424,6 +455,11 @@ body.page-kanban {
 .app-toast--error {
   border-color: rgba(239, 68, 68, 0.5);
   color: #fecaca;
+}
+
+.app-toast--warning {
+  border-color: rgba(245, 158, 11, 0.6);
+  color: #fde68a;
 }
 
 .app-toast--info {
@@ -453,4 +489,27 @@ body.page-kanban {
 
 @keyframes app-spin {
   to { transform: rotate(360deg); }
+}
+
+/* 未保存の変更があるときの保存ボタン表示 */
+#btn-save.has-unsaved {
+  position: relative;
+}
+
+#btn-save.has-unsaved::after {
+  content: '';
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #f59e0b;
+  box-shadow: 0 0 0 2px var(--bg, #0b1220);
+}
+
+/* display 指定が hidden 属性を上書きしてしまうのを防ぐ */
+.app-loading[hidden],
+.app-toast[hidden] {
+  display: none !important;
 }

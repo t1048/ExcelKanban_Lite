@@ -1454,8 +1454,7 @@ function openModal(task, { mode }) {
           TASKS = sanitizeTaskList(await api.get_tasks());
         } else {
           const remaining = TASKS
-            .filter(x => x.No !== CURRENT_EDIT)
-            .map((task, idx) => ({ ...task, No: idx + 1 }));
+            .filter(x => x.No !== CURRENT_EDIT);
           TASKS = sanitizeTaskList(remaining);
         }
         CURRENT_EDIT = null;
