@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -30,6 +31,9 @@ class ExcelFileWatcher(FileSystemEventHandler):
         except Exception:
             self._target_path = store.excel_path
         self._last_notified_mtime: Optional[float] = None
+        self._retry_timer: Optional[threading.Timer] = None
+        self._retry_count = 0
+        self._known_conflict_copies: set = set()
 
     def on_modified(self, event):  # pragma: no cover - relies on filesystem events
         self._handle_event(event, [getattr(event, "src_path", None)])
@@ -50,6 +54,27 @@ class ExcelFileWatcher(FileSystemEventHandler):
             if self._is_target(path_str):
                 self._process_change()
                 break
+            if self._may_be_conflict_copy(path_str):
+                self._notify_conflict_copies()
+                break
+
+    def _may_be_conflict_copy(self, path_str: str) -> bool:
+        name = Path(path_str).name
+        target = self._target_path
+        if name.startswith("~$") or Path(name).suffix.lower() != target.suffix.lower():
+            return False
+        if any(marker in name for marker in (".bak_", ".tmp_", ".merged_", ".kanban.lock")):
+            return False
+        return name.startswith(target.stem) and name != target.name
+
+    def _notify_conflict_copies(self):
+        try:
+            copies = {str(p) for p in self.store.find_conflict_copies()}
+        except Exception:
+            return
+        if copies and not copies.issubset(self._known_conflict_copies):
+            self._known_conflict_copies |= copies
+            push_excel_update(self.window, self.store)
 
     def _is_target(self, path_str: str) -> bool:
         try:
@@ -81,13 +106,28 @@ class ExcelFileWatcher(FileSystemEventHandler):
             return
 
         try:
-            self.store.load_excel()
-            push_excel_update(self.window, self.store)
+            conflicts = self.store.load_excel()
+            push_excel_update(self.window, self.store, {"conflicts": conflicts or []})
             self._last_notified_mtime = mtime
+            self._retry_count = 0
             timestamp = now.strftime("%H:%M:%S")
             print(f"[kanban] Excel change detected ({timestamp}), board updated.")
         except Exception as exc:
-            print(f"[kanban] Failed to handle Excel change: {exc}")
+            # 同期ツールが書き込み途中などで読めない場合は少し待って再試行する
+            print(f"[kanban] Failed to handle Excel change (will retry): {exc}")
+            self._schedule_retry()
+
+    def _schedule_retry(self, delay: float = 3.0):
+        if self._retry_count >= 5:
+            self._retry_count = 0
+            return
+        self._retry_count += 1
+        if self._retry_timer is not None:
+            self._retry_timer.cancel()
+        timer = threading.Timer(delay, self._process_change)
+        timer.daemon = True
+        self._retry_timer = timer
+        timer.start()
 
 
 def start_excel_watcher(

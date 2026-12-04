@@ -457,6 +457,19 @@ function renderSummary() {
   summary.textContent = `表示期間: ${toLocale(from)} 〜 ${toLocale(to)} （${diff}日間） / 対象タスク ${inRange} 件、バックログ ${backlogCount} 件（期限未設定 ${withoutDue} 件）`;
 }
 
+function collectAllAssignees() {
+  const common = window.TaskAppCommon || {};
+  if (typeof common.uniqAssignees === 'function') {
+    return common.uniqAssignees(TASKS);
+  }
+  const set = new Set();
+  (Array.isArray(TASKS) ? TASKS : []).forEach(t => {
+    const name = String(t?.担当者 ?? '').trim();
+    if (name) set.add(name);
+  });
+  return Array.from(set).sort((a, b) => a.localeCompare(b, 'ja'));
+}
+
 function renderAssigneeFilter() {
   const select = document.getElementById('assignee-filter');
   if (!select) return;

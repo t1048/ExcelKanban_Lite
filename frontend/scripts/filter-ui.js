@@ -13,6 +13,7 @@
     if (!container) return;
     const presetLabel = options.presetLabel || 'プリセット';
     container.innerHTML = `
+      <button type="button" class="btn btn-ghost filters-toggle" aria-expanded="false">絞り込み条件を表示</button>
       <div class="filter">
         <label for="flt-assignee">担当者</label>
         <select id="flt-assignee">
@@ -35,17 +36,17 @@
         </select>
       </div>
 
-      <div class="filter" style="min-width:260px;flex:1;">
+      <div class="filter" style="--filter-min:260px;flex:1;">
         <label>ステータス</label>
         <div class="status-checks" id="flt-statuses"></div>
       </div>
 
-      <div class="filter" style="min-width:260px;flex:1;">
+      <div class="filter" style="--filter-min:260px;flex:1;">
         <label for="flt-keyword">キーワード</label>
         <input type="text" id="flt-keyword" placeholder="タスク・備考を検索" />
       </div>
 
-      <div class="filter" style="min-width:320px;">
+      <div class="filter" style="--filter-min:320px;">
         <label>期限</label>
         <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
           <select id="flt-date-mode" title="期限フィルター">
@@ -68,7 +69,7 @@
         <div class="filter-preset">
           <label for="flt-preset">${presetLabel}</label>
           <div class="preset-actions" style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
-            <select id="flt-preset" style="min-width:180px;">
+            <select id="flt-preset" style="min-width:min(180px,100%);">
               <option value="">（プリセット未選択）</option>
             </select>
             <button id="btn-preset-apply" class="btn" type="button">呼び出し</button>
@@ -79,6 +80,16 @@
         <button id="btn-clear-filters" class="btn" type="button">フィルター解除</button>
       </div>
     `;
+
+    // 狭い画面ではフィルターを折りたためるようにする (CSS で 720px 以下のときのみ表示)
+    const toggle = container.querySelector('.filters-toggle');
+    if (toggle) {
+      toggle.addEventListener('click', () => {
+        const expanded = container.classList.toggle('is-expanded');
+        toggle.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+        toggle.textContent = expanded ? '絞り込み条件を隠す' : '絞り込み条件を表示';
+      });
+    }
   }
 
   function createController(config = {}) {

@@ -6,8 +6,22 @@ import os
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
-import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+
+def show_error_dialog(title: str, message: str) -> None:
+    """起動時エラーを GUI で通知する。tkinter が無い環境では標準出力のみ。"""
+    print(f"[kanban] {title}: {message}")
+    try:
+        import tkinter as tk
+        from tkinter import messagebox
+    except ImportError:
+        return
+    try:
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showerror(title, message, parent=root)
+        root.destroy()
+    except Exception:
+        pass
 
 
 def load_exec_options(path: Path) -> Dict[str, Any]:
@@ -31,6 +45,10 @@ def save_exec_options(path: Path, options: Dict[str, Any]) -> None:
 
 
 def open_option_dialog(initial_options: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    # tkinter は GUI 利用時のみ必要。埋め込み Python 等で無くてもパッケージ import は失敗させない。
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, ttk
+
     root = tk.Tk()
     root.title("Excel Kanban 起動設定")
     root.resizable(False, False)
@@ -73,17 +91,30 @@ def open_option_dialog(initial_options: Dict[str, Any]) -> Optional[Dict[str, An
         def browse():
             initial = string_fields[field_key].get() or ""
             initial_dir = os.path.dirname(initial) if initial else os.getcwd()
-            selected = filedialog.askopenfilename(
-                title=f"{label} を選択",
-                initialdir=initial_dir,
-                filetypes=filetypes,
-            )
+            if not os.path.isdir(initial_dir):
+                initial_dir = os.getcwd()
+            if field_key == "excel":
+                # 存在しないファイル名も指定できるようにする (起動時に新規作成)
+                selected = filedialog.asksaveasfilename(
+                    title=f"{label} を選択（新しい名前を入力すると新規作成）",
+                    initialdir=initial_dir,
+                    initialfile=os.path.basename(initial) if initial else "task.xlsx",
+                    filetypes=filetypes,
+                    defaultextension=".xlsx",
+                    confirmoverwrite=False,
+                )
+            else:
+                selected = filedialog.askopenfilename(
+                    title=f"{label} を選択",
+                    initialdir=initial_dir,
+                    filetypes=filetypes,
+                )
             if selected:
                 string_fields[field_key].set(selected)
 
         ttk.Button(main_frame, text="参照", command=browse).grid(row=row, column=2, padx=(4, 0))
 
-    build_file_row(0, "Excel ファイル", "excel", (("Excel", "*.xlsx"), ("すべて", "*.*")))
+    build_file_row(0, "Excel ファイル", "excel", (("Excel", "*.xlsx *.xlsm"), ("すべて", "*.*")))
     build_file_row(1, "HTML ファイル", "html", (("HTML", "*.html"), ("すべて", "*.*")))
 
     ttk.Label(main_frame, text="ウィンドウタイトル").grid(row=2, column=0, sticky="w", pady=2)
@@ -138,6 +169,14 @@ def open_option_dialog(initial_options: Dict[str, Any]) -> Optional[Dict[str, An
     button_frame.grid(row=8, column=0, columnspan=3, pady=(12, 0))
 
     def on_submit():
+        excel_value = string_fields["excel"].get().strip()
+        if not excel_value:
+            messagebox.showerror("入力エラー", "Excel ファイルを指定してください。")
+            return
+        if not excel_value.lower().endswith((".xlsx", ".xlsm")):
+            messagebox.showerror("入力エラー", "Excel ファイルは .xlsx / .xlsm を指定してください。")
+            return
+
         try:
             width_value = int(string_fields["width"].get())
             height_value = int(string_fields["height"].get())

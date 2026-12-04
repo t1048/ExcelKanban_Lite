@@ -68,6 +68,123 @@
     safeSessionRemove(INITIAL_LOAD_FLAG_KEY);
   }
 
+  /* ---------- 未保存インジケーター / 同期通知 ---------- */
+  const MUTATING_METHODS = new Set(['add_task', 'update_task', 'move_task', 'delete_task', 'update_validations']);
+  let dirtyFlag = false;
+
+  function setDirty(value) {
+    dirtyFlag = Boolean(value);
+    const btn = document.getElementById('btn-save');
+    if (btn) {
+      btn.classList.toggle('has-unsaved', dirtyFlag);
+      btn.title = dirtyFlag ? '未保存の変更があります（Ctrl+S で保存）' : 'Excel へ保存';
+    }
+  }
+
+  function isDirty() {
+    return dirtyFlag;
+  }
+
+  function notify(message, type = 'info', duration) {
+    if (typeof global.showToast === 'function') {
+      global.showToast(message, type, duration);
+    } else {
+      console.log('[kanban]', message);
+    }
+  }
+
+  function formatConflicts(conflicts) {
+    if (!Array.isArray(conflicts) || conflicts.length === 0) return '';
+    const lines = conflicts.slice(0, 5).map(c => `・${c?.message || c?.task || '競合'}`);
+    if (conflicts.length > 5) lines.push(`ほか ${conflicts.length - 5} 件`);
+    return lines.join('\n');
+  }
+
+  const promptedConflictCopies = new Set();
+
+  async function handleConflictCopies(payload) {
+    const copies = Array.isArray(payload?.conflictCopies) ? payload.conflictCopies : [];
+    const fresh = copies.filter(p => !promptedConflictCopies.has(p));
+    if (fresh.length === 0 || !state.api) return;
+    fresh.forEach(p => promptedConflictCopies.add(p));
+    const names = fresh.map(p => String(p).split(/[\\/]/).pop()).join('\n');
+    const ok = global.confirm(
+      '同期ツールが作成した競合コピーが見つかりました。\n' + names +
+      '\n\nこのファイルにだけ存在するタスクを取り込みますか？\n' +
+      '（取り込み後は自動で保存し、競合コピーは「.merged_日時」付きの名前に変更して残します）'
+    );
+    try {
+      if (!ok) {
+        if (typeof state.api.ignore_conflict_copies === 'function') {
+          await state.api.ignore_conflict_copies(fresh);
+        }
+        return;
+      }
+      if (typeof state.api.merge_conflict_copies !== 'function') return;
+      const result = await state.api.merge_conflict_copies(fresh);
+      const added = Number(result?.added) || 0;
+      const detail = formatConflicts(result?.conflicts);
+      notify(`競合コピーから ${added} 件のタスクを取り込みました。` + (detail ? '\n' + detail : ''), detail ? 'warning' : 'success', detail ? 10000 : 4000);
+      receiveUpdate({ ...result, source: 'merge' });
+    } catch (err) {
+      notify('競合コピーの取り込みに失敗しました: ' + (err?.message || err), 'error', 8000);
+    }
+  }
+
+  function handleSyncNotices(payload) {
+    if (!payload || typeof payload !== 'object') return;
+    if (typeof payload.dirty === 'boolean') {
+      setDirty(payload.dirty);
+    }
+    const conflictText = formatConflicts(payload.conflicts);
+    if (payload.source === 'external') {
+      if (conflictText) {
+        notify('他のユーザーの変更を取り込みました（競合あり）\n' + conflictText, 'warning', 10000);
+      } else {
+        notify('Excel の変更を取り込みました', 'info');
+      }
+    } else if (conflictText && payload.source !== 'save' && payload.source !== 'merge') {
+      notify('競合があります\n' + conflictText, 'warning', 10000);
+    }
+    if (Array.isArray(payload.conflictCopies) && payload.conflictCopies.length > 0) {
+      setTimeout(() => { handleConflictCopies(payload); }, 0);
+    }
+  }
+
+  let realtimeHandler = null;
+
+  function receiveUpdate(payload) {
+    let data = payload;
+    if (typeof data === 'string') {
+      try { data = JSON.parse(data); } catch (err) { data = {}; }
+    }
+    handleSyncNotices(data);
+    if (typeof realtimeHandler === 'function') {
+      realtimeHandler(data);
+    }
+  }
+
+  function wrapApi(api) {
+    if (!api || typeof Proxy !== 'function') return api;
+    return new Proxy(api, {
+      get(target, prop) {
+        const value = target[prop];
+        if (typeof value !== 'function') return value;
+        return (...args) => {
+          const result = value.apply(target, args);
+          return Promise.resolve(result).then((res) => {
+            if (MUTATING_METHODS.has(prop)) {
+              setDirty(true);
+            } else if ((prop === 'reload_from_excel' || prop === 'get_state_snapshot') && res && typeof res === 'object') {
+              handleSyncNotices({ ...res, source: 'reload' });
+            }
+            return res;
+          });
+        };
+      },
+    });
+  }
+
   function bindExcelActions({ onSave, onReload, enableKeyboardShortcuts = true } = {}) {
     state.handlers.save = typeof onSave === 'function' ? onSave : null;
     state.handlers.reload = typeof onReload === 'function' ? onReload : null;
@@ -130,8 +247,11 @@
       return null;
     };
 
-    const assignApi = (api, runMode) => {
-      if (!api) return;
+    const assignApi = (rawApi, runMode) => {
+      if (!rawApi) return;
+      if (state.rawApi === rawApi) return; // ready と pywebviewready の二重初期化を防ぐ
+      state.rawApi = rawApi;
+      const api = wrapApi(rawApi);
       state.api = api;
       state.runMode = runMode;
       if (typeof onApiChanged === 'function') {
@@ -155,9 +275,10 @@
       });
     };
 
+    realtimeHandler = handleRealtime;
     global.__kanban_receive_update = (payload) => {
       resetInitialExcelLoadFlag();
-      handleRealtime(payload);
+      receiveUpdate(payload);
     };
 
     global.addEventListener('pywebviewready', () => {
@@ -167,15 +288,31 @@
       }
     });
 
+    const useMock = () => {
+      if (state.rawApi) return;
+      const mock = getMockApi();
+      if (mock) {
+        assignApi(mock, 'mock');
+      }
+    };
+
     ready(() => {
       const pyApi = global.pywebview?.api;
-      if (pyApi) {
+      if (pyApi && Object.keys(pyApi).length > 0) {
         assignApi(pyApi, 'pywebview');
+      } else if (global.pywebview) {
+        // pywebview 内では API の注入が DOMContentLoaded より遅れることがある。
+        // ここでモックに切り替えるとサンプルデータが一瞬表示されるため、イベントを待つ。
+        setTimeout(() => {
+          const lateApi = global.pywebview?.api;
+          if (lateApi && Object.keys(lateApi).length > 0) {
+            assignApi(lateApi, 'pywebview');
+          } else {
+            useMock();
+          }
+        }, 5000);
       } else {
-        const mock = getMockApi();
-        if (mock) {
-          assignApi(mock, 'mock');
-        }
+        useMock();
       }
     });
 
@@ -195,5 +332,10 @@
     markInitialExcelLoadFlag,
     resetInitialExcelLoadFlag,
     bindExcelActions,
+    setDirty,
+    isDirty,
+    notify,
+    formatConflicts,
+    receiveUpdate,
   };
 }(window));
