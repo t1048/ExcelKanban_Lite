@@ -63,19 +63,14 @@
       </div>
       <form id="task-form" class="form">
         <input type="hidden" id="f-no" />
+        <p id="modal-wbs-summary" class="modal-wbs-summary" hidden></p>
         <div class="row">
           <label for="f-status">ステータス</label>
           <select id="f-status"></select>
         </div>
-        <div class="row">
-          <label for="f-major">大分類</label>
-          <input type="text" id="f-major" list="modal-major-list" />
-          <datalist id="modal-major-list"></datalist>
-        </div>
-        <div class="row">
-          <label for="f-minor">中分類</label>
-          <input type="text" id="f-minor" list="modal-minor-list" />
-          <datalist id="modal-minor-list"></datalist>
+        <div class="row" style="grid-column: 1/-1;">
+          <label for="f-parent">親タスク（WBS 上の位置）</label>
+          <select id="f-parent"></select>
         </div>
         <div class="row">
           <label for="f-priority">優先度</label>
@@ -104,6 +99,7 @@
         </div>
         <div class="modal-actions" id="modal-actions">
           <button type="button" id="btn-delete" class="btn btn-danger">削除</button>
+          <button type="button" id="btn-add-child" class="btn">＋ サブタスク</button>
           <span style="flex:1"></span>
           <button type="button" id="btn-cancel" class="btn">キャンセル</button>
           <button type="submit" class="btn btn-success">保存</button>
@@ -114,11 +110,13 @@
 
   <script src="../scripts/appValidation.js" defer></script>
   <script src="../scripts/appPresets.js" defer></script>
+  <script src="../scripts/wbsTree.js" defer></script>
   <script src="../scripts/common.js" defer></script>
   <script src="../scripts/appRuntime.js" defer></script>
   <script src="../scripts/header.js" defer></script>
   <script src="../scripts/excelSync.js" defer></script>
   <script src="../scripts/filter-ui.js" defer></script>
+  <script src="../scripts/modalHelper.js" defer></script>
   <script src="../scripts/pageBase.js" defer></script>
   <script src="../scripts/index.js" defer></script>
 </body>

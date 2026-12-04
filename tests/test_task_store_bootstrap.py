@@ -19,8 +19,6 @@ def _build_initial_workbook(path: Path, sheet_name: str) -> None:
     ws.append(TASK_COLUMNS)
     ws.append([
         "未着手",
-        "カテゴリA",
-        "中分類A",
         "タスクA",
         "Alice",
         "高",
@@ -29,8 +27,6 @@ def _build_initial_workbook(path: Path, sheet_name: str) -> None:
     ])
     ws.append([
         "進行中",
-        "カテゴリB",
-        "中分類B",
         "タスクB",
         "Bob",
         "中",

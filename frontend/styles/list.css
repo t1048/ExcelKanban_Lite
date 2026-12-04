@@ -381,45 +381,6 @@ table.task-list tbody tr:hover {
   background: rgba(56, 189, 248, 0.08);
 }
 
-table.task-list tbody tr.group-row {
-  cursor: default;
-}
-
-table.task-list tbody tr.group-row td {
-  padding: 10px 18px;
-  font-weight: 600;
-  color: #e2e8f0;
-  border-bottom: 1px solid rgba(148, 163, 184, 0.25);
-}
-
-table.task-list tbody tr.group-row td.group-cell {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-
-table.task-list tbody tr.group-row .group-count {
-  font-size: 12px;
-  color: var(--muted);
-}
-
-table.task-list tbody tr.group-major td {
-  background: rgba(30, 64, 175, 0.28);
-  border-left: 4px solid rgba(59, 130, 246, 0.6);
-  color: #dbeafe;
-}
-
-table.task-list tbody tr.group-minor td {
-  background: rgba(15, 118, 110, 0.24);
-  border-left: 4px solid rgba(16, 185, 129, 0.55);
-  font-weight: 500;
-  color: #ccfbf1;
-}
-
-table.task-list tbody tr.group-row:hover {
-  background: transparent;
-}
-
 .group-context-menu {
   position: fixed;
   z-index: 2000;
@@ -498,7 +459,6 @@ body.is-column-resizing * {
 }
 
 .status-pill,
-.category-pill,
 .priority-pill,
 .due-badge {
   display: inline-flex;
@@ -530,23 +490,6 @@ body.is-column-resizing * {
   border-color: rgba(147, 51, 234, 0.5);
   background: rgba(147, 51, 234, 0.2);
   color: #e9d5ff;
-}
-
-.category-pill {
-  border: 1px solid rgba(148, 163, 184, 0.35);
-  background: rgba(148, 163, 184, 0.12);
-}
-
-.category-major {
-  background: rgba(59, 130, 246, 0.18);
-  border-color: rgba(59, 130, 246, 0.4);
-  color: #bfdbfe;
-}
-
-.category-minor {
-  background: rgba(16, 185, 129, 0.18);
-  border-color: rgba(16, 185, 129, 0.35);
-  color: #bbf7d0;
 }
 
 .priority-pill {
@@ -601,4 +544,224 @@ body.is-column-resizing * {
   table.task-list tbody td {
     padding: 10px 12px;
   }
+}
+
+/* ===================== WBS ツリー ===================== */
+.wbs-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 18px 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.wbs-toolbar .btn {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.wbs-toolbar-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.wbs-toolbar-stats {
+  margin-left: auto;
+}
+
+.wbs-toolbar-hint {
+  width: 100%;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+table.task-list.wbs-tree:focus {
+  outline: none;
+}
+
+table.task-list.wbs-tree tbody td {
+  padding: 8px 12px;
+  vertical-align: middle;
+}
+
+table.task-list td.wbs-number {
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+table.task-list tbody tr.is-parent td.task-cell .tree-title {
+  font-weight: 600;
+}
+
+table.task-list tbody tr.wbs-level-0.is-parent td {
+  background: rgba(30, 64, 175, 0.18);
+}
+
+table.task-list tbody tr.wbs-level-1.is-parent td {
+  background: rgba(15, 118, 110, 0.12);
+}
+
+table.task-list tbody tr.is-selected td {
+  background: rgba(56, 189, 248, 0.18);
+  box-shadow: inset 0 1px 0 rgba(56, 189, 248, 0.5), inset 0 -1px 0 rgba(56, 189, 248, 0.5);
+}
+
+table.task-list tbody tr.is-context td {
+  opacity: 0.5;
+}
+
+table.task-list tbody tr.is-dragging td {
+  opacity: 0.35;
+}
+
+table.task-list tbody tr.drop-before td {
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+
+table.task-list tbody tr.drop-after td {
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+
+table.task-list tbody tr.drop-inside td {
+  background: rgba(56, 189, 248, 0.22);
+}
+
+.tree-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-left: calc(var(--wbs-level, 0) * 22px);
+  min-width: 0;
+}
+
+.tree-toggle {
+  flex: 0 0 20px;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 20px;
+  padding: 0;
+}
+
+.tree-toggle:hover {
+  background: rgba(148, 163, 184, 0.18);
+  color: var(--text);
+}
+
+.tree-toggle.is-leaf {
+  cursor: default;
+  visibility: hidden;
+}
+
+.tree-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.tree-count {
+  flex-shrink: 0;
+  font-size: 11px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.18);
+  color: var(--muted);
+}
+
+.row-actions {
+  display: inline-flex;
+  gap: 2px;
+  margin-left: auto;
+  flex-shrink: 0;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+table.task-list tbody tr:hover .row-actions,
+table.task-list tbody tr.is-selected .row-actions {
+  opacity: 1;
+}
+
+.row-action {
+  width: 24px;
+  height: 24px;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  border-radius: 6px;
+  background: rgba(15, 23, 42, 0.6);
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1;
+  padding: 0;
+}
+
+.row-action:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.due-rollup {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.due-rollup--late {
+  margin-top: 4px;
+  color: #fca5a5;
+}
+
+tr.quick-add-row td {
+  background: rgba(34, 197, 94, 0.08);
+}
+
+.quick-add-cell {
+  gap: 10px;
+  padding-left: calc(var(--wbs-level, 0) * 22px + 116px);
+}
+
+.quick-add-target {
+  font-size: 12px;
+  color: #86efac;
+  white-space: nowrap;
+}
+
+.quick-add-input {
+  flex: 1;
+  min-width: 240px;
+  max-width: 560px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(34, 197, 94, 0.55);
+  background: rgba(15, 23, 42, 0.85);
+  color: var(--text);
+  font-size: 13px;
+}
+
+.quick-add-hint {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.empty-message .btn {
+  margin-top: 8px;
+}
+
+.group-context-menu-item:disabled {
+  opacity: 0.4;
+  cursor: default;
+  background: transparent;
+}
+
+.group-context-menu-sep {
+  height: 1px;
+  margin: 4px 0;
+  background: rgba(148, 163, 184, 0.25);
 }

@@ -8,7 +8,6 @@ const {
   parseISO: parseISODate,
   statusColor,
   toLocaleDate,
-  collectCategoryOptions,
   uniqAssignees,
 } = window.TaskAppCommon;
 
@@ -39,7 +38,7 @@ let TASKS = [];
 let STATUSES = [];
 let VALIDATIONS = {};
 let excelSyncHandlers = null;
-const VALIDATION_COLUMNS = ["ステータス", "大分類", "中分類", "タスク", "担当者", "優先度", "期限", "備考"];
+const VALIDATION_COLUMNS = ["ステータス", "タスク", "担当者", "優先度", "期限", "備考"];
 let CURRENT_DRAG = null;
 let cleanupAutoScroll = null;
 
@@ -636,8 +635,7 @@ function renderBacklog() {
     const dueLabel = document.createElement('span');
     dueLabel.textContent = due ? `期限: ${toLocale(due)}` : '期限: 未設定';
     meta.appendChild(dueLabel);
-    meta.appendChild(createLabelValueSpan('大分類', task.大分類));
-    meta.appendChild(createLabelValueSpan('中分類', task.中分類));
+    appendWbsMeta(meta, task);
     meta.appendChild(createLabelValueSpan('重要度', task.優先度));
     meta.appendChild(createLabelValueSpan('担当', task.担当者));
     item.appendChild(meta);
@@ -646,6 +644,22 @@ function renderBacklog() {
   });
 
   container.appendChild(list);
+}
+
+/** WBS 番号と上位タスクのパンくずを表示する */
+function appendWbsMeta(meta, task) {
+  if (task.wbs) {
+    const wbs = document.createElement('span');
+    wbs.textContent = `WBS ${task.wbs}`;
+    meta.appendChild(wbs);
+  }
+  const pathText = window.TaskTree?.pathLabel(task) || '';
+  if (pathText) {
+    const path = document.createElement('span');
+    path.className = 'task-path';
+    path.textContent = `上位: ${pathText}`;
+    meta.appendChild(path);
+  }
 }
 
 function createLabelValueSpan(label, value) {
@@ -687,11 +701,7 @@ function renderTaskCard(task) {
 
   meta.appendChild(createLabelValueSpan('ステータス', task.ステータス));
 
-  const majorLabel = String(task.大分類 ?? '').trim();
-  meta.appendChild(createLabelValueSpan('大分類', majorLabel));
-
-  const minorLabel = String(task.中分類 ?? '').trim();
-  meta.appendChild(createLabelValueSpan('中分類', minorLabel));
+  appendWbsMeta(meta, task);
 
   const priorityText = String(task.優先度 ?? '').trim();
   meta.appendChild(createLabelValueSpan('重要度', priorityText));
@@ -884,4 +894,5 @@ async function updateTaskDue(no, dueIso) {
   } catch (err) {
     alert('期限の更新に失敗: ' + (err?.message || err));
   }
+  TASKS = sanitizeTaskList(TASKS);
 }

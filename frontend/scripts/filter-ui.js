@@ -5,8 +5,7 @@
     ASSIGNEE_FILTER_ALL: '__ALL__',
     ASSIGNEE_FILTER_UNASSIGNED: '__UNASSIGNED__',
     ASSIGNEE_UNASSIGNED_LABEL: '（未割り当て）',
-    CATEGORY_FILTER_ALL: '__CATEGORY_ALL__',
-    CATEGORY_FILTER_MINOR_ALL: '__CATEGORY_MINOR_ALL__',
+    SCOPE_FILTER_ALL: '__SCOPE_ALL__',
   };
 
   function renderHeaderTemplate(container, options = {}) {
@@ -22,18 +21,15 @@
         </select>
       </div>
 
-      <div class="filter">
-        <label for="flt-major">大分類</label>
-        <select id="flt-major">
-          <option value="${constants.CATEGORY_FILTER_ALL}">（すべて）</option>
+      <div class="filter" style="--filter-min:220px;">
+        <label for="flt-scope">WBS 範囲</label>
+        <select id="flt-scope" title="選んだタスクとその配下だけを表示します">
+          <option value="${constants.SCOPE_FILTER_ALL}">（すべて）</option>
         </select>
-      </div>
-
-      <div class="filter">
-        <label for="flt-minor">中分類</label>
-        <select id="flt-minor" disabled>
-          <option value="${constants.CATEGORY_FILTER_MINOR_ALL}">（すべて）</option>
-        </select>
+        <label class="filter-inline-check" title="サブタスクを持たない実作業のタスクだけを表示します">
+          <input type="checkbox" id="flt-leaf-only" />
+          <span>末端タスクのみ</span>
+        </label>
       </div>
 
       <div class="filter" style="--filter-min:260px;flex:1;">
@@ -43,7 +39,7 @@
 
       <div class="filter" style="--filter-min:260px;flex:1;">
         <label for="flt-keyword">キーワード</label>
-        <input type="text" id="flt-keyword" placeholder="タスク・備考を検索" />
+        <input type="text" id="flt-keyword" placeholder="タスク・備考・WBS 番号を検索" />
       </div>
 
       <div class="filter" style="--filter-min:320px;">
@@ -139,7 +135,7 @@
         statuses: set,
         keyword: '',
         date: { mode: 'none', from: '', to: '' },
-        category: { major: constants.CATEGORY_FILTER_ALL, minor: constants.CATEGORY_FILTER_MINOR_ALL },
+        scope: { root: constants.SCOPE_FILTER_ALL, leafOnly: false },
       };
     };
 
@@ -159,9 +155,9 @@
           from: filters.date?.from || '',
           to: filters.date?.to || '',
         },
-        category: {
-          major: filters.category?.major ?? constants.CATEGORY_FILTER_ALL,
-          minor: filters.category?.minor ?? constants.CATEGORY_FILTER_MINOR_ALL,
+        scope: {
+          root: filters.scope?.root ?? constants.SCOPE_FILTER_ALL,
+          leafOnly: Boolean(filters.scope?.leafOnly),
         },
       };
 
@@ -232,10 +228,12 @@
         to: String(dateRaw.to ?? ''),
       };
 
-      const categoryRaw = data.category && typeof data.category === 'object' ? data.category : {};
-      const major = String(categoryRaw.major ?? '').trim() || constants.CATEGORY_FILTER_ALL;
-      const minor = String(categoryRaw.minor ?? '').trim() || constants.CATEGORY_FILTER_MINOR_ALL;
-      next.category = { major, minor };
+      // 旧バージョンのプリセット (大分類 / 中分類) は WBS 範囲「すべて」として扱う
+      const scopeRaw = data.scope && typeof data.scope === 'object' ? data.scope : {};
+      next.scope = {
+        root: String(scopeRaw.root ?? '').trim() || constants.SCOPE_FILTER_ALL,
+        leafOnly: Boolean(scopeRaw.leafOnly),
+      };
 
       return next;
     };
@@ -294,69 +292,11 @@
       return true;
     };
 
-    const collectCategoryOptions = () => {
-      const majorMap = new Map();
-      const looseMinors = new Set();
-
-      const ensureMajor = (name) => {
-        const text = String(name ?? '').trim();
-        if (!text) return null;
-        if (!majorMap.has(text)) {
-          majorMap.set(text, new Set());
-        }
-        return majorMap.get(text);
-      };
-
-      if (Array.isArray(state.tasks)) {
-        state.tasks.forEach(task => {
-          const major = String(task?.大分類 ?? '').trim();
-          const minor = String(task?.中分類 ?? '').trim();
-          if (major) {
-            const set = ensureMajor(major);
-            if (minor && set) {
-              set.add(minor);
-            }
-          } else if (minor) {
-            looseMinors.add(minor);
-          }
-        });
-      }
-
-      const validatedMajors = Array.isArray(state.validations['大分類']) ? state.validations['大分類'] : [];
-      validatedMajors.forEach(name => {
-        ensureMajor(name);
-      });
-
-      const validatedMinors = Array.isArray(state.validations['中分類']) ? state.validations['中分類'] : [];
-      validatedMinors.forEach(name => {
-        const text = String(name ?? '').trim();
-        if (!text) return;
-        let assigned = false;
-        majorMap.forEach(set => {
-          if (set.has(text)) assigned = true;
-        });
-        if (!assigned) {
-          looseMinors.add(text);
-        }
-      });
-
-      const majorList = Array.from(majorMap.keys()).sort((a, b) => a.localeCompare(b, 'ja'));
-      const minorMap = new Map();
-      majorList.forEach(major => {
-        const minors = Array.from(majorMap.get(major) ?? new Set())
-          .sort((a, b) => a.localeCompare(b, 'ja'));
-        minorMap.set(major, minors);
-      });
-
-      const allMinorsSet = new Set();
-      minorMap.forEach(list => {
-        list.forEach(value => allMinorsSet.add(value));
-      });
-      looseMinors.forEach(value => allMinorsSet.add(value));
-
-      const allMinors = Array.from(allMinorsSet).sort((a, b) => a.localeCompare(b, 'ja'));
-
-      return { majorList, minorMap, allMinors };
+    /** WBS 範囲の候補 = サブタスクを持つタスク (WBS 順) */
+    const collectScopeOptions = () => {
+      const TT = global.TaskTree;
+      if (!TT) return [];
+      return TT.build(state.tasks).ordered.filter(t => t.hasChildren);
     };
 
     const uniqAssignees = () => {
@@ -569,66 +509,36 @@
         });
       }
 
-      const majorSel = container.querySelector('#flt-major');
-      const minorSel = container.querySelector('#flt-minor');
-      if (majorSel && minorSel) {
-        const { majorList, minorMap, allMinors } = collectCategoryOptions();
-        let currentMajor = filters.category?.major ?? constants.CATEGORY_FILTER_ALL;
-        let currentMinor = filters.category?.minor ?? constants.CATEGORY_FILTER_MINOR_ALL;
-
-        if (!majorList.includes(currentMajor)) {
-          currentMajor = constants.CATEGORY_FILTER_ALL;
-          filters.category.major = constants.CATEGORY_FILTER_ALL;
+      const scopeSel = container.querySelector('#flt-scope');
+      if (scopeSel) {
+        const options = collectScopeOptions();
+        const TT = global.TaskTree;
+        scopeSel.innerHTML = '';
+        const all = document.createElement('option');
+        all.value = constants.SCOPE_FILTER_ALL;
+        all.textContent = '（すべて）';
+        scopeSel.appendChild(all);
+        options.forEach(task => {
+          const opt = document.createElement('option');
+          opt.value = String(task.id ?? task.No);
+          opt.textContent = TT ? TT.indentedLabel(task) : String(task.タスク ?? '');
+          scopeSel.appendChild(opt);
+        });
+        const current = filters.scope?.root ?? constants.SCOPE_FILTER_ALL;
+        if (!Array.from(scopeSel.options).some(o => o.value === current)) {
+          filters.scope = { ...(filters.scope || {}), root: constants.SCOPE_FILTER_ALL };
         }
-
-        const majorOptions = [
-          `<option value="${constants.CATEGORY_FILTER_ALL}">（すべて）</option>`
-        ].concat(majorList.map(name => `<option value="${name}">${name}</option>`));
-        majorSel.innerHTML = majorOptions.join('');
-        majorSel.value = currentMajor;
-
-        const renderMinorOptions = ({ preserve = false } = {}) => {
-          const isAllMajor = currentMajor === constants.CATEGORY_FILTER_ALL;
-          const majorsMinors = isAllMajor ? (allMinors || []) : (minorMap.get(currentMajor) || []);
-          const minorOptions = [
-            `<option value="${constants.CATEGORY_FILTER_MINOR_ALL}">（すべて）</option>`
-          ].concat(majorsMinors.map(name => `<option value="${name}">${name}</option>`));
-          minorSel.innerHTML = minorOptions.join('');
-
-          if (!preserve) {
-            currentMinor = constants.CATEGORY_FILTER_MINOR_ALL;
-          }
-
-          if (currentMinor !== constants.CATEGORY_FILTER_MINOR_ALL && !majorsMinors.includes(currentMinor)) {
-            currentMinor = constants.CATEGORY_FILTER_MINOR_ALL;
-          }
-
-          if (majorsMinors.length === 0) {
-            currentMinor = constants.CATEGORY_FILTER_MINOR_ALL;
-            minorSel.disabled = true;
-          } else {
-            minorSel.disabled = false;
-          }
-
-          filters.category.minor = currentMinor;
-          minorSel.value = currentMinor;
-        };
-
-        renderMinorOptions({ preserve: true });
-
-        majorSel.onchange = () => {
-          currentMajor = majorSel.value;
-          filters.category.major = currentMajor;
-          if (currentMajor !== constants.CATEGORY_FILTER_ALL) {
-            currentMinor = constants.CATEGORY_FILTER_MINOR_ALL;
-          }
-          renderMinorOptions({ preserve: currentMajor === constants.CATEGORY_FILTER_ALL });
+        scopeSel.value = filters.scope.root;
+        scopeSel.onchange = () => {
+          filters.scope = { ...(filters.scope || {}), root: scopeSel.value };
           notifyChange();
         };
-
-        minorSel.onchange = () => {
-          currentMinor = minorSel.value;
-          filters.category.minor = currentMinor;
+      }
+      const leafEl = container.querySelector('#flt-leaf-only');
+      if (leafEl) {
+        leafEl.checked = Boolean(filters.scope?.leafOnly);
+        leafEl.onchange = () => {
+          filters.scope = { ...(filters.scope || {}), leafOnly: leafEl.checked };
           notifyChange();
         };
       }
@@ -718,19 +628,17 @@
       const statuses = filters.statuses;
       const df = filters.date;
       const keyword = (filters.keyword || '').trim().toLowerCase();
-      const majorFilter = filters.category?.major ?? constants.CATEGORY_FILTER_ALL;
-      const minorFilter = filters.category?.minor ?? constants.CATEGORY_FILTER_MINOR_ALL;
-
-      const shouldFilterMajor = majorFilter !== constants.CATEGORY_FILTER_ALL;
-      const shouldFilterMinor = minorFilter !== constants.CATEGORY_FILTER_MINOR_ALL;
+      const scopeRoot = filters.scope?.root ?? constants.SCOPE_FILTER_ALL;
+      const leafOnly = Boolean(filters.scope?.leafOnly);
+      const shouldFilterScope = scopeRoot !== constants.SCOPE_FILTER_ALL;
 
       return source.filter(t => {
-        if (shouldFilterMajor || shouldFilterMinor) {
-          const major = String(t?.大分類 ?? '').trim();
-          const minor = String(t?.中分類 ?? '').trim();
-          if (shouldFilterMajor && major !== majorFilter) return false;
-          if (shouldFilterMinor && minor !== minorFilter) return false;
+        if (shouldFilterScope) {
+          const id = String(t?.id ?? t?.No ?? '');
+          const ancestors = Array.isArray(t?.ancestorIds) ? t.ancestorIds : [];
+          if (id !== scopeRoot && !ancestors.includes(scopeRoot)) return false;
         }
+        if (leafOnly && t?.hasChildren) return false;
 
         const who = String(t?.担当者 ?? '').trim();
         if (assignee === constants.ASSIGNEE_FILTER_UNASSIGNED) {
@@ -745,7 +653,9 @@
         if (keyword) {
           const title = String(t?.タスク ?? '').toLowerCase();
           const note = String(t?.備考 ?? '').toLowerCase();
-          if (!title.includes(keyword) && !note.includes(keyword)) return false;
+          const wbs = String(t?.wbs ?? '');
+          const wbsHit = wbs && (wbs === keyword || wbs.startsWith(`${keyword}.`));
+          if (!title.includes(keyword) && !note.includes(keyword) && !wbsHit) return false;
         }
 
         if (df.mode === 'none') return true;

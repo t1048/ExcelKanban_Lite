@@ -142,23 +142,60 @@ body.page-kanban {
   overflow-wrap: anywhere;
 }
 
-.card-category {
+/* WBS: 上位タスクのパンくず */
+.card-path {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  align-items: center;
+  gap: 4px;
   margin-bottom: 6px;
+  font-size: 11px;
+  color: #93c5fd;
+  min-width: 0;
 }
 
-.badge-major {
-  color: #bfdbfe;
-  background: rgba(59, 130, 246, 0.18);
-  border-color: rgba(59, 130, 246, 0.35);
+.card-path-item {
+  max-width: 14em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.badge-minor {
-  color: #bbf7d0;
-  background: rgba(16, 185, 129, 0.18);
-  border-color: rgba(16, 185, 129, 0.35);
+.card-path-sep {
+  color: var(--muted);
+}
+
+/* サブタスクを持つ (まとめ役の) タスク */
+.card.card-parent {
+  border-left: 3px solid rgba(96, 165, 250, 0.7);
+}
+
+.card-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 6px;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.card:hover .card-actions,
+.card:focus-within .card-actions {
+  opacity: 1;
+}
+
+.card-action {
+  border: 1px dashed rgba(148, 163, 184, 0.45);
+  background: transparent;
+  color: var(--muted);
+  border-radius: 8px;
+  padding: 2px 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.card-action:hover {
+  color: var(--accent);
+  border-color: var(--accent);
 }
 
 .badge-assignee {

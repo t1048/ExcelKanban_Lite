@@ -35,7 +35,7 @@ let TASKS = [];
 let STATUSES = [];
 let VALIDATIONS = {};
 let excelSyncHandlers = null;
-const VALIDATION_COLUMNS = ["ステータス", "大分類", "中分類", "タスク", "担当者", "優先度", "期限", "備考"];
+const VALIDATION_COLUMNS = ["ステータス", "タスク", "担当者", "優先度", "期限", "備考"];
 const ASSIGNEE_FILTER_ALL = '';
 const ASSIGNEE_FILTER_UNASSIGNED = '__UNASSIGNED__';
 const ASSIGNEE_UNASSIGNED_LABEL = '（未割り当て）';
@@ -781,15 +781,23 @@ function renderTaskChip(task) {
     no.textContent = `No.${task.No}`;
     meta.appendChild(no);
   }
-  const majorLabel = String(task.大分類 ?? '').trim();
-  const major = document.createElement('span');
-  major.textContent = `大分類: ${majorLabel || '未設定'}`;
-  meta.appendChild(major);
-
-  const minorLabel = String(task.中分類 ?? '').trim();
-  const minor = document.createElement('span');
-  minor.textContent = `中分類: ${minorLabel || '未設定'}`;
-  meta.appendChild(minor);
+  if (task.wbs) {
+    const wbs = document.createElement('span');
+    wbs.textContent = `WBS ${task.wbs}`;
+    meta.appendChild(wbs);
+  }
+  const pathText = window.TaskTree?.pathLabel(task) || '';
+  if (pathText) {
+    const path = document.createElement('span');
+    path.className = 'task-path';
+    path.textContent = `上位: ${pathText}`;
+    meta.appendChild(path);
+  }
+  if (task.hasChildren && task.progress) {
+    const progress = document.createElement('span');
+    progress.textContent = `サブタスク ${task.progress.done}/${task.progress.total} 完了`;
+    meta.appendChild(progress);
+  }
 
   const priorityLabel = String(task.優先度 ?? '').trim();
   const priority = document.createElement('span');

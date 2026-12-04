@@ -7,7 +7,10 @@ from .constants import (
     DEFAULT_VALIDATIONS,
     HIDDEN_META_COLUMNS,
     META_ID_COLUMN,
+    META_ORDER_COLUMN,
+    META_PARENT_COLUMN,
     TASK_COLUMNS,
+    WBS_COLUMN,
 )
 from .excel_watcher import ExcelFileWatcher, start_excel_watcher
 from .gui_dialog import load_exec_options, open_option_dialog, save_exec_options
@@ -29,8 +32,11 @@ __all__ = [
     "HIDDEN_META_COLUMNS",
     "JsApi",
     "META_ID_COLUMN",
+    "META_ORDER_COLUMN",
+    "META_PARENT_COLUMN",
     "TASK_COLUMNS",
     "TaskStore",
+    "WBS_COLUMN",
     "format_priority",
     "from_iso_date_str",
     "load_exec_options",

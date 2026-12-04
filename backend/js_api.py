@@ -71,7 +71,23 @@ class JsApi:
         return self.store.move_task(_task_key(no_value), new_status)
 
     def delete_task(self, no_value: Any) -> bool:
+        """タスクを配下のタスクごと削除する。"""
         return self.store.delete_task(_task_key(no_value))
+
+    # ---- WBS (入れ子構造) ----
+    def move_task_node(self, no_value: Any, parent: Any = None, before: Any = None) -> Dict[str, Any]:
+        """タスクを parent の子として before の直前 (省略時は末尾) に移動する。"""
+        return self.store.move_task_node(
+            _task_key(no_value),
+            _task_key(parent) if parent not in (None, "") else None,
+            _task_key(before) if before not in (None, "") else None,
+        )
+
+    def indent_task(self, no_value: Any) -> Dict[str, Any]:
+        return self.store.indent_task(_task_key(no_value))
+
+    def outdent_task(self, no_value: Any) -> Dict[str, Any]:
+        return self.store.outdent_task(_task_key(no_value))
 
     def has_unsaved_changes(self) -> bool:
         return self.store.has_unsaved_changes()

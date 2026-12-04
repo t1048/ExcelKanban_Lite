@@ -37,15 +37,24 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 import pandas as pd
 from openpyxl import Workbook, load_workbook
+from openpyxl.styles import Alignment
 from openpyxl.utils import get_column_letter, range_boundaries
 from openpyxl.worksheet.datavalidation import DataValidation
+from openpyxl.worksheet.properties import Outline
 
 from .constants import (
+    COMPLETED_STATUSES,
+    DATA_COLUMNS,
     DEFAULT_STATUSES,
     DEFAULT_VALIDATIONS,
     HIDDEN_META_COLUMNS,
+    LEGACY_CATEGORY_COLUMNS,
     META_ID_COLUMN,
+    META_ORDER_COLUMN,
+    META_PARENT_COLUMN,
+    STRUCTURE_COLUMNS,
     TASK_COLUMNS,
+    WBS_COLUMN,
 )
 from .utils import (
     format_priority,
@@ -54,6 +63,7 @@ from .utils import (
     sanitize_text_for_excel,
     to_iso_date_str,
 )
+from .wbs import WbsTree, build_tree, needs_renumber, order_between, resolve_parent_by_wbs
 
 MAX_BACKUP_COUNT = 10
 SUPPORTED_SUFFIXES = (".xlsx", ".xlsm")
@@ -67,6 +77,11 @@ WRITE_RETRY_DELAY = 0.6
 
 _ZWSP = "​"
 _INTERNAL_MARKERS = (".bak_", ".tmp_", ".merged_", ".kanban.lock")
+_WBS_HINT_COLUMN = "__wbs_hint"
+_LEGACY_GROUP_PREFIX = "grp-"
+# Excel の行アウトライン (グループ化) は 7 段まで
+_EXCEL_MAX_OUTLINE_LEVEL = 7
+_EXCEL_MAX_INDENT = 15
 
 
 class ExcelAccessError(RuntimeError):
@@ -201,8 +216,8 @@ class TaskStore:
         self.excel_path = Path(excel_path)
         self._lock = threading.RLock()
         self._meta_id_column = META_ID_COLUMN
-        self._df = pd.DataFrame(columns=TASK_COLUMNS + HIDDEN_META_COLUMNS)
-        self._column_order: List[str] = list(TASK_COLUMNS) + list(HIDDEN_META_COLUMNS)
+        self._df = pd.DataFrame(columns=DATA_COLUMNS + [META_ID_COLUMN])
+        self._column_order: List[str] = list(DATA_COLUMNS) + [META_ID_COLUMN]
         self._statuses: List[str] = list(DEFAULT_STATUSES)
         self._requested_sheet_name: str | None = (
             sheet_name.strip() if isinstance(sheet_name, str) and sheet_name.strip() else None
@@ -218,7 +233,7 @@ class TaskStore:
         self._deleted_row_ids: Set[str] = set()
         # 最後に Excel と同期した時点の内容 (行 ID → 正規化済みの行)
         self._base_rows: Dict[str, Dict[str, Any]] = {}
-        self._base_columns: List[str] = list(TASK_COLUMNS)
+        self._base_columns: List[str] = list(DATA_COLUMNS)
         self._loaded_once = False
         self._validations_dirty = False
         # 行 ID → 画面に表示する番号 (セッション中は不変)
@@ -253,8 +268,11 @@ class TaskStore:
             wb = Workbook()
             ws = wb.active
             ws.title = self._requested_sheet_name or "Sheet1"
-            ws.append(TASK_COLUMNS + [self._meta_id_column])
-            ws.column_dimensions[get_column_letter(len(TASK_COLUMNS) + 1)].hidden = True
+            header = [WBS_COLUMN] + TASK_COLUMNS + HIDDEN_META_COLUMNS
+            ws.append(header)
+            for idx, name in enumerate(header, start=1):
+                if name in HIDDEN_META_COLUMNS:
+                    ws.column_dimensions[get_column_letter(idx)].hidden = True
             tmp = self.excel_path.with_name(
                 f"{self.excel_path.stem}.tmp_{uuid.uuid4().hex[:8]}{self.excel_path.suffix}"
             )
@@ -331,7 +349,12 @@ class TaskStore:
 
         df = self._rows_to_dataframe(rows)
         had_meta_column = self._meta_id_column in df.columns
+        if had_meta_column:
+            missing_id = df[self._meta_id_column].map(_is_missing).tolist()
+        else:
+            missing_id = [True] * len(df)
         df = self._ensure_row_ids(df, deterministic=True)
+        df = self._apply_wbs_hints(df, missing_id)
         return df, sheet_name, validations, had_meta_column
 
     def _rows_to_dataframe(self, rows: List[List[Any]]) -> pd.DataFrame:
@@ -364,26 +387,128 @@ class TaskStore:
 
         if "No" in df.columns:
             df = df.drop(columns=["No"])
+        if WBS_COLUMN in df.columns:
+            df = df.rename(columns={WBS_COLUMN: _WBS_HINT_COLUMN})
         # 自動生成された空列名 (列N) で中身が空のものは捨てる
         for col in list(df.columns):
             if re.fullmatch(r"列\d+", str(col)) and df[col].map(_is_missing).all():
                 df = df.drop(columns=[col])
-        for col in TASK_COLUMNS:
+        legacy = META_PARENT_COLUMN not in df.columns and any(
+            c in df.columns for c in LEGACY_CATEGORY_COLUMNS
+        )
+        for col in DATA_COLUMNS:
             if col not in df.columns:
                 df[col] = None
-        extra = [c for c in df.columns if c not in TASK_COLUMNS]
-        df = df[TASK_COLUMNS + extra].copy()
+        extra = [c for c in df.columns if c not in DATA_COLUMNS]
+        df = df[DATA_COLUMNS + extra].copy()
 
         df["タスク"] = df["タスク"].map(lambda v: "" if _is_missing(v) else str(v).strip())
         df = df[df["タスク"] != ""].reset_index(drop=True)
         for col in df.columns:
-            if col == "期限" or col == self._meta_id_column:
+            if col in ("期限", self._meta_id_column, META_PARENT_COLUMN, META_ORDER_COLUMN):
                 continue
             df[col] = df[col].map(
                 lambda v: _strip_formula_guard(v) if isinstance(v, str) else v
             )
         df["期限"] = df["期限"].map(self._coerce_date)
+        df[META_PARENT_COLUMN] = df[META_PARENT_COLUMN].map(
+            lambda v: None if _is_missing(v) else str(v).strip()
+        )
+        if legacy:
+            df = self._migrate_legacy_categories(df)
         return df
+
+    # ------------------------------------------------------------------ #
+    # 旧形式 (大分類 / 中分類) からの移行・WBS 番号からの親推定
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _legacy_group_id(*names: str) -> str:
+        basis = "\0".join(names)
+        return _LEGACY_GROUP_PREFIX + hashlib.sha1(basis.encode("utf-8")).hexdigest()[:20]
+
+    def _migrate_legacy_categories(self, df: pd.DataFrame) -> pd.DataFrame:
+        """大分類 / 中分類 を「親タスク」に置き換える。
+
+        同じ分類名からは常に同じ ID の親タスクを作る (決定的) ため、保存前に何度読み直しても、
+        また複数人が同時に旧形式のファイルを開いても、同じタスクとして扱われマージできる。
+        """
+        def text(value: Any) -> str:
+            return "" if _is_missing(value) else _strip_formula_guard(str(value)).strip()
+
+        majors = df["大分類"].map(text).tolist() if "大分類" in df.columns else [""] * len(df)
+        minors = df["中分類"].map(text).tolist() if "中分類" in df.columns else [""] * len(df)
+
+        groups: Dict[str, Dict[str, Any]] = {}
+        children_status: Dict[str, List[str]] = {}
+
+        def ensure_group(gid: str, title: str, parent: Optional[str], order: float) -> None:
+            if gid not in groups:
+                groups[gid] = {"タスク": title, META_PARENT_COLUMN: parent, META_ORDER_COLUMN: order}
+
+        parents: List[Optional[str]] = []
+        for pos, (major, minor) in enumerate(zip(majors, minors)):
+            parent: Optional[str] = None
+            if major:
+                parent = self._legacy_group_id("major", major)
+                ensure_group(parent, major, None, pos - 0.5)
+            if minor:
+                minor_id = self._legacy_group_id("minor", major, minor)
+                ensure_group(minor_id, minor, parent, pos - 0.25)
+                parent = minor_id
+            parents.append(parent)
+            status = text(df.iloc[pos]["ステータス"])
+            cur = parent
+            while cur:
+                children_status.setdefault(cur, []).append(status)
+                cur = groups[cur][META_PARENT_COLUMN]
+
+        df = df.copy()
+        if self._meta_id_column not in df.columns:
+            df[self._meta_id_column] = None
+        df[META_PARENT_COLUMN] = parents
+        df[META_ORDER_COLUMN] = [float(i) for i in range(len(df))]
+        df = df.drop(columns=[c for c in LEGACY_CATEGORY_COLUMNS if c in df.columns])
+        if not groups:
+            return df
+
+        def derive_status(statuses: List[str]) -> str:
+            if statuses and all(s.lower() in COMPLETED_STATUSES for s in statuses):
+                return "完了"
+            if all(s in ("", "未着手") for s in statuses):
+                return "未着手"
+            return "進行中"
+
+        rows = []
+        for gid, info in groups.items():
+            row = {col: None for col in df.columns}
+            row.update(info)
+            row["ステータス"] = derive_status(children_status.get(gid, []))
+            row[self._meta_id_column] = gid
+            rows.append(row)
+        addition = pd.DataFrame(rows, columns=df.columns, dtype=object)
+        return pd.concat([df, addition], ignore_index=True)
+
+    def _apply_wbs_hints(self, df: pd.DataFrame, missing_id: List[bool]) -> pd.DataFrame:
+        """Excel で直接追加された (ID の無い) 行は、WBS 列の番号から親を推定する。"""
+        if _WBS_HINT_COLUMN not in df.columns:
+            return df
+        df = df.copy()
+        hints = df[_WBS_HINT_COLUMN].tolist()
+        ids = df[self._meta_id_column].astype(str).tolist()
+        numbers = {
+            rid: ("" if _is_missing(h) else str(h).strip()) for rid, h in zip(ids, hints)
+        }
+        for pos, rid in enumerate(ids):
+            if pos >= len(missing_id) or not missing_id[pos]:
+                continue
+            if not _is_missing(df.at[pos, META_PARENT_COLUMN]):
+                continue
+            parent = resolve_parent_by_wbs(
+                {k: v for k, v in numbers.items() if k != rid}, hints[pos]
+            )
+            if parent:
+                df.at[pos, META_PARENT_COLUMN] = parent
+        return df.drop(columns=[_WBS_HINT_COLUMN])
 
     @staticmethod
     def _coerce_date(value: Any):
@@ -413,7 +538,7 @@ class TaskStore:
                 # ID の無い行 (Excel で直接追加された行など) は内容から決定的な ID を作り、
                 # 再読込のたびに別の行として扱われるのを防ぐ。
                 basis = json.dumps(
-                    [_norm_value(c, df.at[idx, c]) for c in TASK_COLUMNS],
+                    [_norm_value(c, df.at[idx, c]) for c in TASK_COLUMNS + [META_PARENT_COLUMN]],
                     ensure_ascii=False,
                     default=str,
                 )
@@ -432,8 +557,9 @@ class TaskStore:
         return uuid.uuid4().hex
 
     def _ensure_meta_columns(self, df: pd.DataFrame) -> pd.DataFrame:
-        if self._meta_id_column not in df.columns:
-            df[self._meta_id_column] = None
+        for col in STRUCTURE_COLUMNS + [self._meta_id_column]:
+            if col not in df.columns:
+                df[col] = None
         return df
 
     def load_excel(self, *, create_if_missing: bool = False):
@@ -501,8 +627,8 @@ class TaskStore:
         self._dirty_row_ids = dirty
         self._deleted_row_ids = {rid for rid in self._deleted_row_ids if rid in self._base_rows}
 
-        extra = [c for c in merged_df.columns if c not in TASK_COLUMNS]
-        merged_df = merged_df.reindex(columns=TASK_COLUMNS + extra).reset_index(drop=True)
+        extra = [c for c in merged_df.columns if c not in DATA_COLUMNS]
+        merged_df = merged_df.reindex(columns=DATA_COLUMNS + extra).reset_index(drop=True)
         self._df = merged_df
         self._column_order = list(merged_df.columns)
         for rid in merged_df[self._meta_id_column].astype(str):
@@ -523,9 +649,9 @@ class TaskStore:
 
         columns = list(
             dict.fromkeys(
-                TASK_COLUMNS
-                + [c for c in remote_df.columns if c not in TASK_COLUMNS]
-                + [c for c in local_df.columns if c not in TASK_COLUMNS]
+                DATA_COLUMNS
+                + [c for c in remote_df.columns if c not in DATA_COLUMNS]
+                + [c for c in local_df.columns if c not in DATA_COLUMNS]
             )
         )
         if self._meta_id_column in columns:
@@ -598,6 +724,19 @@ class TaskStore:
                 })
             merged.append({c: local.get(c) for c in columns})
 
+        # 親タスクが (他ユーザー or ローカルで) 削除され、子だけが残った場合は最上位へ移す
+        merged_ids = {str(r[self._meta_id_column]) for r in merged}
+        for row in merged:
+            parent = row.get(META_PARENT_COLUMN)
+            if _is_missing(parent) or str(parent).strip() in merged_ids:
+                continue
+            row[META_PARENT_COLUMN] = None
+            conflicts.append({
+                "type": "orphaned",
+                "task": label(row),
+                "message": f"「{label(row)}」の親タスクが削除されたため、最上位に移動しました。",
+            })
+
         merged_df = pd.DataFrame(merged, columns=columns) if merged else pd.DataFrame(columns=columns)
         return merged_df, conflicts
 
@@ -624,7 +763,10 @@ class TaskStore:
             ws.cell(row=1, column=id_col_idx, value=self._meta_id_column)
             ws.column_dimensions[get_column_letter(id_col_idx)].hidden = True
             task_col_idx = header_row.index("タスク") + 1 if "タスク" in header_row else None
-            id_values = [str(v) for v in df[self._meta_id_column].tolist()]
+            id_values = [
+                str(v) for v in df[self._meta_id_column].tolist()
+                if not str(v).startswith(_LEGACY_GROUP_PREFIX)
+            ]
             id_index = 0
             for row_idx in range(2, ws.max_row + 1):
                 if id_index >= len(id_values):
@@ -786,9 +928,23 @@ class TaskStore:
     # ------------------------------------------------------------------ #
     # 公開 API
     # ------------------------------------------------------------------ #
+    def _tree(self, df: Optional[pd.DataFrame] = None) -> WbsTree:
+        df = self._df if df is None else df
+        if len(df) == 0:
+            return build_tree([], [], [])
+        parents = df[META_PARENT_COLUMN].tolist() if META_PARENT_COLUMN in df.columns else [None] * len(df)
+        orders = df[META_ORDER_COLUMN].tolist() if META_ORDER_COLUMN in df.columns else [None] * len(df)
+        return build_tree(df[self._meta_id_column].astype(str).tolist(), parents, orders)
+
     def get_tasks(self) -> List[Dict[str, Any]]:
+        """タスクを WBS の表示順 (深さ優先) で返す。"""
         with self._lock:
-            return [self._format_row(i, self._df.iloc[i]) for i in range(len(self._df))]
+            tree = self._tree()
+            positions = {rid: pos for pos, rid in enumerate(tree.ids)}
+            return [
+                self._format_row(positions[rid], self._df.iloc[positions[rid]], tree)
+                for rid in tree.order
+            ]
 
     def get_statuses(self) -> List[str]:
         with self._lock:
@@ -831,18 +987,23 @@ class TaskStore:
             self._validations_dirty = True
             self._rebuild_statuses()
 
-    def _format_row(self, idx: int, row: pd.Series) -> Dict[str, Any]:
+    def _format_row(self, idx: int, row: pd.Series, tree: Optional[WbsTree] = None) -> Dict[str, Any]:
         def text(col: str) -> str:
             value = row.get(col)
             return "" if _is_missing(value) else str(value)
 
         row_id = str(row.get(self._meta_id_column) or "")
+        if tree is None:
+            tree = self._tree()
         return {
             "No": self._assign_no(row_id) if row_id else int(idx + 1),
             "id": row_id,
+            "parentId": tree.parent.get(row_id, ""),
+            "order": tree.sort_key.get(row_id, 0.0),
+            "wbs": tree.wbs.get(row_id, ""),
+            "level": tree.level.get(row_id, 0),
+            "childCount": len(tree.children.get(row_id, [])),
             "ステータス": text("ステータス").strip(),
-            "大分類": text("大分類").strip(),
-            "中分類": text("中分類").strip(),
             "タスク": text("タスク").strip(),
             "担当者": text("担当者").strip(),
             "優先度": format_priority(row.get("優先度")) if not _is_missing(row.get("優先度")) else "",
@@ -867,6 +1028,58 @@ class TaskStore:
                 return pos
         raise KeyError("指定したタスクが見つかりません（他のユーザーにより削除された可能性があります）。")
 
+    def _resolve_row_id(self, ref: Any) -> str:
+        """No / 行 ID / タスク dict を行 ID に変換する。空・0 はルート ("")。"""
+        if isinstance(ref, dict):
+            ref = ref.get("id") or ref.get("No")
+        if ref is None or (isinstance(ref, str) and not ref.strip()):
+            return ""
+        if isinstance(ref, (int, float)) and not isinstance(ref, bool) and int(ref) == 0:
+            return ""
+        pos = self._resolve_row_index(ref)
+        return str(self._df.iloc[pos][self._meta_id_column])
+
+    def _position_of(self, row_id: str) -> int:
+        ids = self._df[self._meta_id_column].astype(str).tolist()
+        try:
+            return ids.index(row_id)
+        except ValueError:
+            raise KeyError("指定したタスクが見つかりません（他のユーザーにより削除された可能性があります）。")
+
+    def _set_cell(self, row_id: str, column: str, value: Any) -> None:
+        if column not in self._df.columns:
+            self._df[column] = None
+        if self._df[column].dtype != object:
+            self._df[column] = self._df[column].astype(object)
+        row_index = self._df.index[self._position_of(row_id)]
+        self._df.at[row_index, column] = value
+        self._dirty_row_ids.add(row_id)
+        self._deleted_row_ids.discard(row_id)
+
+    def _place_node(self, row_id: str, parent_id: str, before_id: str = "") -> None:
+        """row_id を parent_id の子として before_id の直前 (省略時は末尾) に置く。"""
+        parent_id = parent_id or ""
+        if parent_id == row_id:
+            raise ValueError("タスクを自分自身の配下には移動できません。")
+        tree = self._tree()
+        if parent_id and parent_id not in tree.parent:
+            raise KeyError("移動先の親タスクが見つかりません。")
+        if parent_id and tree.is_ancestor(row_id, parent_id):
+            raise ValueError("タスクを自分の配下のタスクの下には移動できません。")
+
+        siblings = [s for s in tree.children.get(parent_id, []) if s != row_id]
+        keys = [tree.sort_key[s] for s in siblings]
+        if needs_renumber(keys):
+            # Excel で直接追加された行など並び順が重複している場合のみ振り直す
+            for i, sid in enumerate(siblings, start=1):
+                self._set_cell(sid, META_ORDER_COLUMN, float(i))
+            keys = [float(i) for i in range(1, len(siblings) + 1)]
+        index = siblings.index(before_id) if before_id and before_id in siblings else len(siblings)
+        prev_key = keys[index - 1] if index > 0 else None
+        next_key = keys[index] if index < len(keys) else None
+        self._set_cell(row_id, META_PARENT_COLUMN, parent_id or None)
+        self._set_cell(row_id, META_ORDER_COLUMN, order_between(prev_key, next_key))
+
     def _ensure_status_registered(self, name: str):
         name = name.strip()
         if name and name not in self._statuses:
@@ -879,10 +1092,10 @@ class TaskStore:
             if not title:
                 raise ValueError("タスクは必須項目です。")
             due = from_iso_date_str(task.get("期限", "") or "")
+            parent_id = self._resolve_row_id(task.get("parentId"))
+            before_id = self._resolve_row_id(task.get("beforeId")) if task.get("beforeId") else ""
             row = {
                 "ステータス": str(task.get("ステータス", "") or "").strip(),
-                "大分類": str(task.get("大分類", "") or "").strip(),
-                "中分類": str(task.get("中分類", "") or "").strip(),
                 "タスク": title,
                 "担当者": str(task.get("担当者", "") or "").strip(),
                 "優先度": normalize_priority(task.get("優先度")),
@@ -901,7 +1114,8 @@ class TaskStore:
             self._ensure_status_registered(row["ステータス"])
             self._dirty_row_ids.add(row_id)
             self._deleted_row_ids.discard(row_id)
-            new_index = len(self._df) - 1
+            self._place_node(row_id, parent_id, before_id)
+            new_index = self._position_of(row_id)
             return self._format_row(new_index, self._df.iloc[new_index])
 
     def update_task(self, no_value: Any, patch: Dict[str, Any]) -> Dict[str, Any]:
@@ -910,7 +1124,7 @@ class TaskStore:
             i = self._resolve_row_index(no_value)
             row_index = self._df.index[i]
             updates: Dict[str, Any] = {}
-            for col in ("ステータス", "大分類", "中分類", "担当者"):
+            for col in ("ステータス", "担当者"):
                 if col in patch:
                     updates[col] = str(patch[col] or "").strip()
             if "タスク" in patch:
@@ -934,23 +1148,77 @@ class TaskStore:
             row_id = str(self._df.at[row_index, self._meta_id_column])
             self._dirty_row_ids.add(row_id)
             self._deleted_row_ids.discard(row_id)
-            return self._format_row(i, self._df.loc[row_index])
+            if "parentId" in patch:
+                new_parent = self._resolve_row_id(patch.get("parentId"))
+                before_id = self._resolve_row_id(patch.get("beforeId")) if patch.get("beforeId") else ""
+                if new_parent != self._tree().parent.get(row_id, "") or before_id:
+                    self._place_node(row_id, new_parent, before_id)
+            pos = self._position_of(row_id)
+            return self._format_row(pos, self._df.iloc[pos])
 
     def move_task(self, no_value: Any, new_status: str) -> Dict[str, Any]:
         return self.update_task(no_value, {"ステータス": new_status})
 
+    # ------------------------------------------------------------------ #
+    # WBS 構造の操作
+    # ------------------------------------------------------------------ #
+    def move_task_node(self, no_value: Any, parent: Any = None, before: Any = None) -> Dict[str, Any]:
+        """タスクを別の親の下 (parent 空ならルート) の before の直前 (省略時は末尾) に移動する。"""
+        with self._lock:
+            row_id = self._resolve_row_id(no_value)
+            if not row_id:
+                raise KeyError("移動するタスクを指定してください。")
+            parent_id = self._resolve_row_id(parent)
+            before_id = self._resolve_row_id(before) if before not in (None, "") else ""
+            self._place_node(row_id, parent_id, before_id)
+            pos = self._position_of(row_id)
+            return self._format_row(pos, self._df.iloc[pos])
+
+    def indent_task(self, no_value: Any) -> Dict[str, Any]:
+        """直前の兄弟タスクの子にする (一段下げる)。"""
+        with self._lock:
+            row_id = self._resolve_row_id(no_value)
+            siblings = self._tree().siblings(row_id)
+            idx = siblings.index(row_id)
+            if idx == 0:
+                raise ValueError("直前に同じ階層のタスクが無いため、一段下げられません。")
+            return self.move_task_node(row_id, siblings[idx - 1], None)
+
+    def outdent_task(self, no_value: Any) -> Dict[str, Any]:
+        """親タスクの直後に移す (一段上げる)。"""
+        with self._lock:
+            row_id = self._resolve_row_id(no_value)
+            tree = self._tree()
+            parent_id = tree.parent.get(row_id, "")
+            if not parent_id:
+                raise ValueError("最上位のタスクはこれ以上上げられません。")
+            grand = tree.parent.get(parent_id, "")
+            uncles = tree.children.get(grand, [])
+            idx = uncles.index(parent_id)
+            before = uncles[idx + 1] if idx + 1 < len(uncles) else None
+            return self.move_task_node(row_id, grand, before)
+
+    def get_subtree_ids(self, no_value: Any) -> List[str]:
+        with self._lock:
+            row_id = self._resolve_row_id(no_value)
+            return [row_id] + self._tree().descendants(row_id)
+
     def delete_task(self, no_value: Any) -> bool:
+        """タスクを配下のタスクごと削除する。"""
         with self._lock:
             try:
-                idx = self._resolve_row_index(no_value)
+                row_id = self._resolve_row_id(no_value)
             except KeyError:
                 return False
-            row_index = self._df.index[idx]
-            row_id = str(self._df.at[row_index, self._meta_id_column])
-            self._df = self._df.drop(index=row_index).reset_index(drop=True)
-            self._dirty_row_ids.discard(row_id)
-            if row_id in self._base_rows:
-                self._deleted_row_ids.add(row_id)
+            if not row_id:
+                return False
+            targets = set([row_id] + self._tree().descendants(row_id))
+            mask = self._df[self._meta_id_column].astype(str).isin(targets)
+            self._df = self._df[~mask].reset_index(drop=True)
+            for rid in targets:
+                self._dirty_row_ids.discard(rid)
+                if rid in self._base_rows:
+                    self._deleted_row_ids.add(rid)
             return True
 
     # ------------------------------------------------------------------ #
@@ -1105,24 +1373,44 @@ class TaskStore:
         }
 
     def _write_sheet(self, ws, df: pd.DataFrame) -> None:
+        """WBS の表示順で書き出す。
+
+        先頭に WBS 番号列、タスク名は階層に応じてインデントし、行のアウトライン
+        (グループ化) も設定するので、Excel 上でも階層の折りたたみができる。
+        """
         extra_columns = [
-            c for c in df.columns if c not in TASK_COLUMNS and c != self._meta_id_column
+            c for c in df.columns if c not in DATA_COLUMNS and c != self._meta_id_column
         ]
-        ordered_columns = TASK_COLUMNS + extra_columns + [self._meta_id_column]
+        ordered_columns = TASK_COLUMNS + extra_columns + HIDDEN_META_COLUMNS
+        tree = self._tree(df)
         df = df.reindex(columns=ordered_columns)
-        excel_columns = ["No"] + ordered_columns
+        positions = {rid: pos for pos, rid in enumerate(tree.ids)}
+        excel_columns = [WBS_COLUMN] + ordered_columns
 
         if ws.max_row >= 1:
             ws.delete_rows(1, ws.max_row)
+        for dim in list(ws.row_dimensions.values()):
+            dim.outline_level = 0
+            dim.hidden = False
+        ws.sheet_properties.outlinePr = Outline(summaryBelow=False, summaryRight=True)
         ws.append(excel_columns)
         for idx, col_name in enumerate(excel_columns, start=1):
             if col_name in HIDDEN_META_COLUMNS:
                 ws.column_dimensions[get_column_letter(idx)].hidden = True
-        for row_num, row in enumerate(df.itertuples(index=False, name=None), start=1):
-            values: List[Any] = [row_num]
+        task_col_idx = excel_columns.index("タスク") + 1
+        for row_num, rid in enumerate(tree.order, start=2):
+            row = df.iloc[positions[rid]].tolist()
+            values: List[Any] = [tree.wbs.get(rid, "")]
             for col_name, value in zip(ordered_columns, row):
                 values.append(self._to_excel_value(col_name, value))
             ws.append(values)
+            ws.cell(row=row_num, column=1).number_format = "@"
+            level = tree.level.get(rid, 0)
+            if level:
+                ws.cell(row=row_num, column=task_col_idx).alignment = Alignment(
+                    indent=min(level, _EXCEL_MAX_INDENT)
+                )
+                ws.row_dimensions[row_num].outline_level = min(level, _EXCEL_MAX_OUTLINE_LEVEL)
 
         due_col_idx = excel_columns.index("期限") + 1
         for (cell,) in ws.iter_rows(min_row=2, max_row=ws.max_row, min_col=due_col_idx, max_col=due_col_idx):
@@ -1216,7 +1504,7 @@ class TaskStore:
                 current = {
                     str(r[self._meta_id_column]): r for r in self._df.to_dict("records")
                 }
-                compare_cols = [c for c in TASK_COLUMNS]
+                compare_cols = list(DATA_COLUMNS)
                 new_rows = []
                 for row in other_df.to_dict("records"):
                     rid = str(row[self._meta_id_column])

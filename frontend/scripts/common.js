@@ -66,36 +66,58 @@
     const pad = (n) => String(n).padStart(2, '0');
     const toISO = (date) => `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
     const today = new Date();
-    const majorCategories = ['プロジェクトA', 'プロジェクトB', 'プロジェクトC'];
-    const minorCategories = ['企画', '設計', '実装', '検証'];
-    const sampleTasks = Array.from({ length: 8 }).map((_, idx) => {
-      const due = new Date(today);
-      due.setDate(today.getDate() + idx - 2);
-      const status = baseStatuses[idx % baseStatuses.length];
-      statusSet.add(status);
-      const major = majorCategories[idx % majorCategories.length];
-      const minor = minorCategories[idx % minorCategories.length];
-      return {
-        ステータス: status,
-        大分類: major,
-        中分類: minor,
-        タスク: `サンプルタスク ${idx + 1}`,
-        担当者: ['田中', '佐藤', '鈴木', '高橋'][idx % 4],
-        優先度: ['高', '中', '低'][idx % 3],
-        期限: toISO(due),
-        備考: idx % 2 === 0 ? 'モックデータ' : ''
-      };
-    });
-    // No はバックエンドと同様にセッション中は不変 (削除しても他タスクの番号はずれない)
+    const dueIn = (days) => {
+      const d = new Date(today);
+      d.setDate(today.getDate() + days);
+      return toISO(d);
+    };
+    // [タスク, ステータス, 担当者, 優先度, 期限(今日からの日数 / null), 子タスク]
+    const sample = [
+      ['Webサイトリニューアル', '進行中', '田中', '高', 30, [
+        ['要件定義', '完了', '田中', '高', -10, [
+          ['関係者ヒアリング', '完了', '佐藤', '中', -15, []],
+          ['要件定義書の作成', '完了', '田中', '高', -10, []],
+        ]],
+        ['設計', '進行中', '佐藤', '高', 5, [
+          ['画面設計', '進行中', '佐藤', '高', 2, []],
+          ['DB設計', '未着手', '鈴木', '中', 5, []],
+        ]],
+        ['実装', '未着手', '鈴木', '中', 20, [
+          ['フロントエンド', '未着手', '高橋', '中', 18, []],
+          ['バックエンド', '未着手', '鈴木', '中', 20, []],
+        ]],
+        ['リリース判定', '未着手', '田中', '高', 30, []],
+      ]],
+      ['社内勉強会', '保留', '高橋', '低', null, [
+        ['資料作成', '保留', '高橋', '低', 0, []],
+      ]],
+    ];
     let nextNo = 1;
-    const tasks = sampleTasks.map(task => ({ ...task, __no: nextNo++ }));
+    // No はバックエンドと同様にセッション中は不変 (削除しても他タスクの番号はずれない)
+    const tasks = [];
+    const addSample = (items, parentId) => {
+      items.forEach(([title, status, who, prio, due, kids], idx) => {
+        const no = nextNo++;
+        const record = {
+          ステータス: status,
+          タスク: title,
+          担当者: who,
+          優先度: prio,
+          期限: due === null ? '' : dueIn(due),
+          備考: '',
+          parentId,
+          order: idx + 1,
+          __no: no,
+        };
+        tasks.push(record);
+        addSample(kids, `mock-${no}`);
+      });
+    };
+    addSample(sample, '');
     let validations = {
       'ステータス': Array.from(statusSet),
-      '大分類': Array.from(new Set(majorCategories)),
-      '中分類': Array.from(new Set(minorCategories)),
       '優先度': [...PRIORITY_DEFAULT_OPTIONS]
     };
-
 
     const sanitizeStatus = (status) => {
       const text = String(status ?? '').trim();
@@ -120,9 +142,6 @@
       const status = sanitizeStatus(payload?.ステータス);
       statusSet.add(status);
 
-      const major = String(payload?.大分類 ?? '').trim();
-      const minor = String(payload?.中分類 ?? '').trim();
-
       const title = String(payload?.タスク ?? '').trim();
       if (!title) {
         throw new Error('タスクは必須です');
@@ -130,8 +149,6 @@
 
       return {
         ステータス: status,
-        大分類: major,
-        中分類: minor,
         タスク: title,
         担当者: String(payload?.担当者 ?? '').trim(),
         優先度: normalizePriority(payload?.優先度),
@@ -140,13 +157,18 @@
       };
     };
 
+    const idOf = (record) => `mock-${record.__no}`;
     const toPublic = (task) => {
       const { __no, ...rest } = task;
-      return { ...rest, No: __no, id: `mock-${__no}` };
+      return { ...rest, No: __no, id: idOf(task) };
     };
-    const withSequentialNo = () => tasks.map(toPublic);
+    const withSequentialNo = () => {
+      const tree = global.TaskTree ? global.TaskTree.build(tasks.map(toPublic)) : null;
+      return tree ? tree.ordered : tasks.map(toPublic);
+    };
 
     const locateTask = (no) => {
+      if (no && typeof no === 'object') no = no.id ?? no.No;
       const key = String(no ?? '').replace(/^mock-/, '');
       const idx = tasks.findIndex(task => String(task.__no) === key);
       if (idx < 0) {
@@ -154,6 +176,44 @@
       }
       return { index: idx, record: tasks[idx] };
     };
+
+    const resolveId = (ref) => {
+      if (ref === null || ref === undefined || ref === '' || ref === 0) return '';
+      const located = locateTask(ref);
+      if (!located) throw new Error('指定したタスクが見つかりません');
+      return idOf(located.record);
+    };
+
+    const currentTree = () => global.TaskTree.build(tasks.map(toPublic));
+
+    // backend の TaskStore._place_node と同じ規則で親と並び順を決める
+    const placeNode = (record, parentRef, beforeRef) => {
+      const id = idOf(record);
+      const parentId = resolveId(parentRef);
+      const beforeId = beforeRef ? resolveId(beforeRef) : '';
+      const tree = currentTree();
+      if (parentId === id || (parentId && tree.isAncestor(id, parentId))) {
+        throw new Error('タスクを自分自身や配下のタスクの下には移動できません。');
+      }
+      const siblings = tree.children(parentId).filter(t => t.id !== id);
+      let keys = siblings.map(t => Number(t.order) || 0);
+      if (new Set(keys).size !== keys.length) {
+        siblings.forEach((t, i) => { locateTask(t.id).record.order = i + 1; });
+        keys = siblings.map((_, i) => i + 1);
+      }
+      const found = siblings.findIndex(t => t.id === beforeId);
+      const index = beforeId && found >= 0 ? found : siblings.length;
+      const prev = index > 0 ? keys[index - 1] : null;
+      const next = index < keys.length ? keys[index] : null;
+      let order = 1;
+      if (prev === null && next !== null) order = next - 1;
+      else if (prev !== null && next === null) order = prev + 1;
+      else if (prev !== null && next !== null) order = (prev + next) / 2;
+      record.parentId = parentId;
+      record.order = order;
+    };
+
+    const findPublic = (record) => withSequentialNo().find(t => t.No === record.__no) || toPublic(record);
 
     const updateValidations = (payload) => {
       const withFallbacks = (source) => {
@@ -206,21 +266,66 @@
         return { ok: true, validations: { ...updated }, statuses: Array.from(statusSet) };
       },
       async add_task(payload) {
-        const record = { ...normalizeTask(payload), __no: nextNo++ };
+        const record = { ...normalizeTask(payload), parentId: '', order: null, __no: nextNo++ };
         tasks.push(record);
-        return toPublic(record);
+        try {
+          placeNode(record, payload?.parentId, payload?.beforeId);
+        } catch (err) {
+          tasks.pop();
+          throw err;
+        }
+        return findPublic(record);
       },
       async update_task(no, payload) {
         const located = locateTask(no);
         if (!located) throw new Error('指定したタスクが見つかりません');
-        const updated = { ...normalizeTask({ ...located.record, ...payload }), __no: located.record.__no };
-        tasks[located.index] = updated;
-        return toPublic(updated);
+        const { record } = located;
+        Object.assign(record, normalizeTask({ ...record, ...payload }));
+        if (payload && Object.prototype.hasOwnProperty.call(payload, 'parentId')) {
+          const nextParent = resolveId(payload.parentId);
+          if (nextParent !== (record.parentId || '') || payload.beforeId) {
+            placeNode(record, nextParent, payload.beforeId);
+          }
+        }
+        return findPublic(record);
+      },
+      async move_task_node(no, parent, before) {
+        const located = locateTask(no);
+        if (!located) throw new Error('指定したタスクが見つかりません');
+        placeNode(located.record, parent, before);
+        return findPublic(located.record);
+      },
+      async indent_task(no) {
+        const located = locateTask(no);
+        if (!located) throw new Error('指定したタスクが見つかりません');
+        const tree = currentTree();
+        const id = idOf(located.record);
+        const siblings = tree.children(tree.get(id).parentId);
+        const idx = siblings.findIndex(t => t.id === id);
+        if (idx <= 0) throw new Error('直前に同じ階層のタスクが無いため、一段下げられません。');
+        placeNode(located.record, siblings[idx - 1].id, null);
+        return findPublic(located.record);
+      },
+      async outdent_task(no) {
+        const located = locateTask(no);
+        if (!located) throw new Error('指定したタスクが見つかりません');
+        const tree = currentTree();
+        const parentId = tree.get(idOf(located.record)).parentId;
+        if (!parentId) throw new Error('最上位のタスクはこれ以上上げられません。');
+        const grand = tree.get(parentId).parentId;
+        const uncles = tree.children(grand);
+        const idx = uncles.findIndex(t => t.id === parentId);
+        placeNode(located.record, grand, uncles[idx + 1]?.id || null);
+        return findPublic(located.record);
       },
       async delete_task(no) {
         const located = locateTask(no);
         if (!located) return false;
-        tasks.splice(located.index, 1);
+        const id = idOf(located.record);
+        const targets = new Set([id, ...currentTree().descendantsOf(id).map(t => t.id)]);
+        for (let i = tasks.length - 1; i >= 0; i -= 1) {
+          if (targets.has(idOf(tasks[i]))) tasks.splice(i, 1);
+        }
         return true;
       },
       async move_task(no, status) {
@@ -269,6 +374,10 @@
     return sanitized;
   }
 
+  /**
+   * タスク一覧を正規化し、WBS の階層情報 (wbs / level / path / progress など) を付与して
+   * WBS の表示順で返す。1 件だけ更新した後も、親の進捗などを再計算するため一覧ごと通すこと。
+   */
   function sanitizeTaskList(rawList) {
     if (!Array.isArray(rawList)) return [];
     const result = [];
@@ -278,7 +387,19 @@
         result.push(sanitized);
       }
     });
-    return result;
+    return global.TaskTree ? global.TaskTree.decorate(result) : result;
+  }
+
+  /** API 経由で一覧を取り直す (構造が変わる操作の後に使う)。失敗時は手元の一覧を再計算する。 */
+  async function refetchTasks(api, fallback) {
+    if (api && typeof api.get_tasks === 'function') {
+      try {
+        return sanitizeTaskList(await api.get_tasks());
+      } catch (err) {
+        console.warn('[kanban] get_tasks failed', err);
+      }
+    }
+    return sanitizeTaskList(Array.isArray(fallback) ? fallback : []);
   }
 
   function normalizeStatePayload(payload) {
@@ -868,71 +989,6 @@
     return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日`;
   }
 
-  function collectCategoryOptions(tasks, validations) {
-    const majorMap = new Map();
-    const looseMinors = new Set();
-
-    const ensureMajor = (name) => {
-      const text = String(name ?? '').trim();
-      if (!text) return null;
-      if (!majorMap.has(text)) {
-        majorMap.set(text, new Set());
-      }
-      return majorMap.get(text);
-    };
-
-    if (Array.isArray(tasks)) {
-      tasks.forEach(task => {
-        const major = String(task?.大分類 ?? '').trim();
-        const minor = String(task?.中分類 ?? '').trim();
-        if (major) {
-          const set = ensureMajor(major);
-          if (minor && set) {
-            set.add(minor);
-          }
-        } else if (minor) {
-          looseMinors.add(minor);
-        }
-      });
-    }
-
-    const validatedMajors = Array.isArray(validations && validations['大分類']) ? validations['大分類'] : [];
-    validatedMajors.forEach(name => {
-      ensureMajor(name);
-    });
-
-    const validatedMinors = Array.isArray(validations && validations['中分類']) ? validations['中分類'] : [];
-    validatedMinors.forEach(name => {
-      const text = String(name ?? '').trim();
-      if (!text) return;
-      let assigned = false;
-      majorMap.forEach(set => {
-        if (set.has(text)) assigned = true;
-      });
-      if (!assigned) {
-        looseMinors.add(text);
-      }
-    });
-
-    const majorList = Array.from(majorMap.keys()).sort((a, b) => a.localeCompare(b, 'ja'));
-    const minorMap = new Map();
-    majorList.forEach(major => {
-      const minors = Array.from(majorMap.get(major) ?? new Set())
-        .sort((a, b) => a.localeCompare(b, 'ja'));
-      minorMap.set(major, minors);
-    });
-
-    const allMinorsSet = new Set();
-    minorMap.forEach(list => {
-      list.forEach(value => allMinorsSet.add(value));
-    });
-    looseMinors.forEach(value => allMinorsSet.add(value));
-
-    const allMinors = Array.from(allMinorsSet).sort((a, b) => a.localeCompare(b, 'ja'));
-
-    return { majorList, minorMap, allMinors };
-  }
-
   function uniqAssignees(tasks) {
     const set = new Set();
     (Array.isArray(tasks) ? tasks : []).forEach(t => { if ((t.担当者 || '').trim()) set.add(t.担当者.trim()); });
@@ -957,6 +1013,7 @@
     ready,
     sanitizeTaskRecord,
     sanitizeTaskList,
+    refetchTasks,
     normalizeStatePayload,
     normalizeStatusLabel,
     denormalizeStatusLabel,
@@ -976,7 +1033,6 @@
     statusColor,
     toISODate,
     toLocaleDate,
-    collectCategoryOptions,
     uniqAssignees,
     comparePriorityValues,
     sanitizeDOMId,

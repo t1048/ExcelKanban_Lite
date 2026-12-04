@@ -25,7 +25,7 @@ def _write_plain_workbook(path: Path, rows):
 
 
 def _row(title, status="未着手", assignee="", notes=""):
-    return [status, "", "", title, assignee, "中", dt.date(2025, 1, 1), notes]
+    return [status, title, assignee, "中", dt.date(2025, 1, 1), notes]
 
 
 def _titles(store):
@@ -115,7 +115,7 @@ def test_same_field_conflict_keeps_local_and_reports(shared_file):
     # 上書き前の内容はバックアップに残っている
     backup = Path(result["backup"])
     assert backup.exists()
-    assert "Alice" in [c.value for c in load_workbook(backup).active["F"]]
+    assert "Alice" in [c.value for c in load_workbook(backup).active["D"]]
 
 
 def test_rows_added_by_others_are_not_lost(shared_file):

@@ -28,23 +28,22 @@ const {
     ASSIGNEE_FILTER_ALL,
     ASSIGNEE_FILTER_UNASSIGNED,
     ASSIGNEE_UNASSIGNED_LABEL,
-    CATEGORY_FILTER_ALL,
-    CATEGORY_FILTER_MINOR_ALL,
   },
 } = window.TaskFilterUI;
 
 const { createTaskPageBase } = window.TaskPageBase || {};
 const { createExcelSyncHandlers } = window.TaskExcelSync || {};
+const { createTaskModal } = window.TaskModalHelper || {};
+const TaskTree = window.TaskTree;
 
 let api;                  // 実際に使う API （後で差し替える）
 let RUN_MODE = 'mock';    // 'mock' | 'pywebview'
 let excelSyncHandlers = null;
 
 /* ===================== 状態 ===================== */
-const VALIDATION_COLUMNS = ["ステータス", "大分類", "中分類", "タスク", "担当者", "優先度", "期限", "備考"];
+const VALIDATION_COLUMNS = ["ステータス", "タスク", "担当者", "優先度", "期限", "備考"];
 let STATUSES = [];
 let TASKS = [];
-let CURRENT_EDIT = null;
 let VALIDATIONS = {};
 const priorityHelper = createPriorityHelper({
   getValidations: () => VALIDATIONS,
@@ -353,77 +352,6 @@ function buildAssigneeWorkload(tasks) {
 }
 
 
-function uniqAssignees() {
-  const set = new Set();
-  TASKS.forEach(t => { if ((t.担当者 || '').trim()) set.add(t.担当者.trim()); });
-  return Array.from(set).sort((a, b) => a.localeCompare(b, 'ja'));
-}
-
-function collectCategoryOptions() {
-  const majorMap = new Map();
-  const looseMinors = new Set();
-
-  const ensureMajor = (name) => {
-    const text = String(name ?? '').trim();
-    if (!text) return null;
-    if (!majorMap.has(text)) {
-      majorMap.set(text, new Set());
-    }
-    return majorMap.get(text);
-  };
-
-  if (Array.isArray(TASKS)) {
-    TASKS.forEach(task => {
-      const major = String(task?.大分類 ?? '').trim();
-      const minor = String(task?.中分類 ?? '').trim();
-      if (major) {
-        const set = ensureMajor(major);
-        if (minor && set) {
-          set.add(minor);
-        }
-      } else if (minor) {
-        looseMinors.add(minor);
-      }
-    });
-  }
-
-  const validatedMajors = Array.isArray(VALIDATIONS['大分類']) ? VALIDATIONS['大分類'] : [];
-  validatedMajors.forEach(name => {
-    ensureMajor(name);
-  });
-
-  const validatedMinors = Array.isArray(VALIDATIONS['中分類']) ? VALIDATIONS['中分類'] : [];
-  validatedMinors.forEach(name => {
-    const text = String(name ?? '').trim();
-    if (!text) return;
-    let assigned = false;
-    majorMap.forEach(set => {
-      if (set.has(text)) assigned = true;
-    });
-    if (!assigned) {
-      looseMinors.add(text);
-    }
-  });
-
-  const majorList = Array.from(majorMap.keys()).sort((a, b) => a.localeCompare(b, 'ja'));
-  const minorMap = new Map();
-  majorList.forEach(major => {
-    const minors = Array.from(majorMap.get(major) ?? new Set())
-      .sort((a, b) => a.localeCompare(b, 'ja'));
-    minorMap.set(major, minors);
-  });
-
-  const allMinorsSet = new Set();
-  minorMap.forEach(list => {
-    list.forEach(value => allMinorsSet.add(value));
-  });
-  looseMinors.forEach(value => allMinorsSet.add(value));
-
-  const allMinors = Array.from(allMinorsSet).sort((a, b) => a.localeCompare(b, 'ja'));
-
-  return { majorList, minorMap, allMinors };
-}
-
 const PRIORITY_LABEL_ORDER = new Map([
   ['最優先', 0],
   ['緊急', 0],
@@ -494,23 +422,26 @@ function renderCard(task) {
   });
 
   el.addEventListener('dblclick', () => openEdit(task.No));
+  if (task.hasChildren) el.classList.add('card-parent');
 
-  const category = document.createElement('div');
-  category.className = 'card-category';
-  let hasCategory = false;
-  if (task.大分類) {
-    const major = document.createElement('span');
-    major.className = 'badge badge-major';
-    major.textContent = task.大分類;
-    category.appendChild(major);
-    hasCategory = true;
-  }
-  if (task.中分類) {
-    const minor = document.createElement('span');
-    minor.className = 'badge badge-minor';
-    minor.textContent = task.中分類;
-    category.appendChild(minor);
-    hasCategory = true;
+  // 上位タスクのパンくず (クリックでその WBS 範囲に絞り込み)
+  if (Array.isArray(task.path) && task.path.length > 0) {
+    const crumbs = document.createElement('div');
+    crumbs.className = 'card-path';
+    crumbs.title = TaskTree ? TaskTree.pathLabel(task) : task.path.join(' › ');
+    task.path.forEach((label, idx) => {
+      if (idx > 0) {
+        const sep = document.createElement('span');
+        sep.className = 'card-path-sep';
+        sep.textContent = '›';
+        crumbs.appendChild(sep);
+      }
+      const crumb = document.createElement('span');
+      crumb.className = 'card-path-item';
+      crumb.textContent = label || '(無題)';
+      crumbs.appendChild(crumb);
+    });
+    el.appendChild(crumbs);
   }
 
   const header = document.createElement('div');
@@ -520,13 +451,10 @@ function renderCard(task) {
   title.textContent = task.タスク || '(無題)';
   const no = document.createElement('div');
   no.className = 'card-no';
-  no.textContent = `#${task.No}`;
+  no.textContent = task.wbs ? task.wbs : `#${task.No}`;
+  no.title = `WBS ${task.wbs || '-'} / No.${task.No}`;
   header.appendChild(title);
   header.appendChild(no);
-
-  if (hasCategory) {
-    el.appendChild(category);
-  }
   const meta = document.createElement('div');
   meta.className = 'card-meta';
   if (task.優先度 !== undefined && task.優先度 !== null && String(task.優先度).trim() !== '') {
@@ -561,8 +489,45 @@ function renderCard(task) {
 
   el.appendChild(header);
   el.appendChild(meta);
+  if (task.hasChildren) {
+    el.appendChild(renderProgress(task));
+  }
   el.appendChild(notes);
+
+  const actions = document.createElement('div');
+  actions.className = 'card-actions';
+  const addChild = document.createElement('button');
+  addChild.type = 'button';
+  addChild.className = 'card-action';
+  addChild.textContent = '＋ サブタスク';
+  addChild.title = 'このタスクを分割してサブタスクを追加';
+  addChild.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    taskModal.openCreateChild(task.id || task.No, { status: task.ステータス });
+  });
+  addChild.addEventListener('dblclick', ev => ev.stopPropagation());
+  actions.appendChild(addChild);
+  el.appendChild(actions);
   return el;
+}
+
+function renderProgress(task) {
+  const p = task.progress || { done: 0, total: 0, ratio: 0 };
+  const wrap = document.createElement('div');
+  wrap.className = 'wbs-progress';
+  wrap.title = `配下の末端タスク ${p.total} 件中 ${p.done} 件完了`;
+  const bar = document.createElement('div');
+  bar.className = 'wbs-progress-bar';
+  const fill = document.createElement('div');
+  fill.className = 'wbs-progress-fill';
+  fill.style.width = `${Math.round((p.ratio || 0) * 100)}%`;
+  bar.appendChild(fill);
+  const label = document.createElement('span');
+  label.className = 'wbs-progress-label';
+  label.textContent = `サブタスク ${p.done}/${p.total}`;
+  wrap.appendChild(bar);
+  wrap.appendChild(label);
+  return wrap;
 }
 
 /* ===================== DnD ===================== */
@@ -585,6 +550,8 @@ async function onDropCard(e, newStatus, dropzone) {
         : null;
       TASKS[current] = sanitized || { ...TASKS[current], ステータス: nextStatus };
     }
+    // 親タスクの進捗を再計算する
+    TASKS = sanitizeTaskList(TASKS);
     filterController?.updateData({
       tasks: TASKS,
       statuses: STATUSES,
@@ -651,229 +618,17 @@ function getFilteredTasks() {
 
 
 /* ===================== モーダル: 追加/編集 ===================== */
-function openCreate() {
-  CURRENT_EDIT = null;
-  openModal({
-    No: '',
-    ステータス: STATUSES[0] || '未着手',
-    大分類: '',
-    中分類: '',
-    タスク: '',
-    担当者: '',
-    優先度: getDefaultPriorityValue(),
-    期限: '',
-    備考: ''
-  }, { mode: 'create' });
-}
-function openEdit(no) {
-  const t = TASKS.find(x => x.No === no);
-  if (!t) return;
-  CURRENT_EDIT = no;
-  openModal(t, { mode: 'edit' });
-}
-
-function setupCategoryInputSuggestions(fmajor, fminor) {
-  const majorListEl = document.getElementById('modal-major-list');
-  const minorListEl = document.getElementById('modal-minor-list');
-  if (!majorListEl && !minorListEl) return;
-
-  const { majorList, minorMap, allMinors } = collectCategoryOptions();
-
-  const fillOptions = (datalist, values) => {
-    if (!datalist) return;
-    datalist.innerHTML = '';
-    if (!Array.isArray(values)) return;
-    const seen = new Set();
-    values.forEach(value => {
-      const text = String(value ?? '').trim();
-      if (!text || seen.has(text)) return;
-      seen.add(text);
-      const opt = document.createElement('option');
-      opt.value = text;
-      datalist.appendChild(opt);
-    });
-  };
-
-  fillOptions(majorListEl, majorList);
-
-  const fallbackMinors = Array.isArray(allMinors) ? allMinors : [];
-  const updateMinorOptions = () => {
-    if (!minorListEl) return;
-    const majorValue = String(fmajor?.value ?? '').trim();
-    let candidates = fallbackMinors;
-    if (majorValue && minorMap.has(majorValue)) {
-      const list = minorMap.get(majorValue) || [];
-      if (Array.isArray(list) && list.length > 0) {
-        candidates = list;
-      }
-    }
-    fillOptions(minorListEl, candidates);
-  };
-
-  updateMinorOptions();
-
-  if (fmajor && minorListEl) {
-    if (typeof fmajor.__minorListHandler === 'function') {
-      fmajor.removeEventListener('input', fmajor.__minorListHandler);
-      fmajor.removeEventListener('change', fmajor.__minorListHandler);
-    }
-    const handler = () => updateMinorOptions();
-    fmajor.__minorListHandler = handler;
-    fmajor.addEventListener('input', handler);
-    fmajor.addEventListener('change', handler);
-  }
-
-  if (fminor && minorListEl) {
-    // Ensure the list is refreshed when the field gains focus after manual edits.
-    if (typeof fminor.__minorListRefresh === 'function') {
-      fminor.removeEventListener('focus', fminor.__minorListRefresh);
-    }
-    const refresh = () => updateMinorOptions();
-    fminor.__minorListRefresh = refresh;
-    fminor.addEventListener('focus', refresh);
-  }
-}
-
-function setupAssigneeInputSuggestions(fassignee) {
-  const datalist = document.getElementById('modal-assignee-list');
-  if (!fassignee || !datalist) return;
-
-  const candidates = Array.isArray(TASKS) ? uniqAssignees() : [];
-  const seen = new Set();
-  datalist.innerHTML = '';
-
-  candidates.forEach(name => {
-    const text = String(name ?? '').trim();
-    if (!text || seen.has(text)) return;
-    seen.add(text);
-    const opt = document.createElement('option');
-    opt.value = text;
-    datalist.appendChild(opt);
-  });
-
-  const current = String(fassignee.value ?? '').trim();
-  if (current && !seen.has(current)) {
-    const opt = document.createElement('option');
-    opt.value = current;
-    datalist.appendChild(opt);
-    seen.add(current);
-  }
-
-  fassignee.setAttribute('list', datalist.id);
-}
-
-function openModal(task, { mode }) {
-  const modal = document.getElementById('modal');
-  const title = document.getElementById('modal-title');
-  const fno = document.getElementById('f-no');
-  const fstat = document.getElementById('f-status');
-  const fmajor = document.getElementById('f-major');
-  const fminor = document.getElementById('f-minor');
-  const fttl = document.getElementById('f-title');
-  const fwho = document.getElementById('f-assignee');
-  const fprio = document.getElementById('f-priority');
-  const fdue = document.getElementById('f-due');
-  const fnote = document.getElementById('f-notes');
-  const btnDelete = document.getElementById('btn-delete');
-
-  title.textContent = mode === 'create' ? 'タスク追加' : 'タスク編集';
-
-  // ステータス選択肢
-  fstat.innerHTML = '';
-  STATUSES.forEach(s => {
-    const opt = document.createElement('option');
-    opt.value = s; opt.textContent = s;
-    fstat.appendChild(opt);
-  });
-
-  fno.value = task.No ?? '';
-  fstat.value = task.ステータス || STATUSES[0] || '未着手';
-  if (fmajor) fmajor.value = task.大分類 || '';
-  if (fminor) fminor.value = task.中分類 || '';
-  setupCategoryInputSuggestions(fmajor, fminor);
-  fttl.value = task.タスク || '';
-  fwho.value = task.担当者 || '';
-  setupAssigneeInputSuggestions(fwho);
-  applyPriorityOptions(fprio, task.優先度, mode === 'create');
-  fdue.value = (task.期限 || '').slice(0, 10);
-  fnote.value = task.備考 || '';
-
-  btnDelete.style.display = (mode === 'edit') ? 'inline-flex' : 'none';
-
-  // ハンドラ
-  document.getElementById('btn-close').onclick = closeModal;
-  document.getElementById('btn-cancel').onclick = closeModal;
-  btnDelete.onclick = async () => {
-    if (!CURRENT_EDIT) return;
-    if (!confirm('削除しますか？')) return;
-    try {
-      const ok = await api.delete_task(CURRENT_EDIT);
-      if (ok) {
-        if (typeof api.get_tasks === 'function') {
-          TASKS = sanitizeTaskList(await api.get_tasks());
-        } else {
-          const remaining = TASKS
-            .filter(x => x.No !== CURRENT_EDIT);
-          TASKS = sanitizeTaskList(remaining);
-        }
-        CURRENT_EDIT = null;
-        closeModal();
-        filterController?.updateData({
-          tasks: TASKS,
-          statuses: STATUSES,
-          validations: VALIDATIONS,
-          preserveStatusSelection: true,
-        });
-        renderBoard();
-      } else {
-        alert('削除できませんでした');
-      }
-    } catch (e) {
-      alert('削除に失敗: ' + (e?.message || e));
-    }
-  };
-
-  const form = document.getElementById('task-form');
-  form.onsubmit = async (e) => {
-    e.preventDefault();
-    const payload = {
-      ステータス: denormalizeStatusLabel(fstat.value),
-      大分類: fmajor ? fmajor.value.trim() : '',
-      中分類: fminor ? fminor.value.trim() : '',
-      タスク: fttl.value.trim(),
-      担当者: fwho.value.trim(),
-      優先度: (fprio.value ?? '').trim(),
-      期限: fdue.value ? fdue.value : '',
-      備考: fnote.value
-    };
-
-    if (!payload.タスク) {
-      alert('タスクを入力してください。');
-      fttl.focus();
-      return;
-    }
-
-    try {
-      if (mode === 'create') {
-        const created = await api.add_task(payload);
-        const sanitized = sanitizeTaskRecord(created, TASKS.length);
-        if (sanitized) {
-          TASKS.push(sanitized);
-        }
-      } else {
-        const no = CURRENT_EDIT;
-        const updated = await api.update_task(no, payload);
-        const i = TASKS.findIndex(x => x.No === no);
-        if (i >= 0) {
-          const sanitized = sanitizeTaskRecord(updated, i);
-          if (sanitized) {
-            TASKS[i] = sanitized;
-          } else {
-            TASKS.splice(i, 1);
-          }
-        }
-      }
-      closeModal();
+const taskModal = typeof createTaskModal === 'function'
+  ? createTaskModal({
+    apiAccessor: () => api,
+    getDataRefs: () => ({
+      statuses: STATUSES,
+      validations: VALIDATIONS,
+      priorityHelper,
+      get tasks() { return TASKS; },
+      set tasks(v) { TASKS = v; },
+    }),
+    onAfterSave: () => {
       filterController?.updateData({
         tasks: TASKS,
         statuses: STATUSES,
@@ -881,16 +636,14 @@ function openModal(task, { mode }) {
         preserveStatusSelection: true,
       });
       renderBoard();
-    } catch (err) {
-      alert('保存に失敗: ' + (err?.message || err));
-    }
-  };
+    },
+  })
+  : { openCreate: () => {}, openCreateChild: () => {}, openEdit: () => {}, closeModal: () => {} };
 
-  modal.classList.add('open');
-  modal.setAttribute('aria-hidden', 'false');
+function openCreate(defaults) {
+  taskModal.openCreate(defaults);
 }
-function closeModal() {
-  const modal = document.getElementById('modal');
-  modal.classList.remove('open');
-  modal.setAttribute('aria-hidden', 'true');
+
+function openEdit(no) {
+  taskModal.openEdit(no);
 }

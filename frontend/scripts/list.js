@@ -1,11 +1,20 @@
-/* ===================== ランタイム切替（mock / pywebview） ===================== */
+/* ===================== WBS ツリーリスト ===================== */
+/*
+ * タスクを入れ子 (WBS) のツリーとして一覧・編集する画面。
+ *  - ▸/▾ で配下の展開・折りたたみ (状態はブラウザに保存)
+ *  - 行のドラッグ＆ドロップ: 行の上端/下端 = 前後に移動、中央 = その行のサブタスクにする
+ *  - 「＋」でサブタスクを連続入力 (Enter で次々に追加、Esc で終了) → タスクを素早く分割できる
+ *  - キーボード: ↑↓ 選択 / ←→ 折りたたみ・展開 / Tab・Shift+Tab 一段下げる・上げる /
+ *    Alt+↑↓ 並べ替え / Enter 編集 / Ctrl+Enter サブタスク追加 / Insert 同じ階層に追加 / Delete 削除
+ */
 const {
-  sanitizeTaskRecord,
   sanitizeTaskList,
+  refetchTasks,
   normalizeStatePayload,
   parseISO,
   getDueState,
   getPriorityLevel,
+  comparePriorityValues,
 } = window.TaskAppCommon;
 
 const {
@@ -17,53 +26,37 @@ const {
   applyValidationState,
   createPriorityHelper,
   normalizeStatusLabel,
-  denormalizeStatusLabel,
   PRIORITY_DEFAULT_OPTIONS,
-  DEFAULT_STATUSES,
   UNSET_STATUS_LABEL,
 } = window.TaskValidation || {};
 
-const {
-  constants: {
-    ASSIGNEE_FILTER_ALL,
-    ASSIGNEE_FILTER_UNASSIGNED,
-    ASSIGNEE_UNASSIGNED_LABEL,
-    CATEGORY_FILTER_ALL,
-    CATEGORY_FILTER_MINOR_ALL,
-  },
-} = window.TaskFilterUI;
-
 const { createTaskPageBase } = window.TaskPageBase || {};
 const { createExcelSyncHandlers } = window.TaskExcelSync || {};
+const { createTaskModal } = window.TaskModalHelper || {};
+const TaskTree = window.TaskTree;
 
 let api;                  // 実際に使う API （後で差し替える）
 let RUN_MODE = 'mock';    // 'mock' | 'pywebview'
 let excelSyncHandlers = null;
 
 /* ===================== 状態 ===================== */
-const VALIDATION_COLUMNS = ["ステータス", "大分類", "中分類", "タスク", "担当者", "優先度", "期限", "備考"];
-const MAJOR_EMPTY_LABEL = '（大分類なし）';
-const MINOR_EMPTY_LABEL = '（中分類なし）';
-const MAJOR_EMPTY_KEY = '__EMPTY_MAJOR__';
-const MINOR_EMPTY_KEY = '__EMPTY_MINOR__';
+const VALIDATION_COLUMNS = ["ステータス", "タスク", "担当者", "優先度", "期限", "備考"];
 let STATUSES = [];
 let TASKS = [];
-let CURRENT_EDIT = null;
 let VALIDATIONS = {};
+let SELECTED_ID = '';
+let QUICK_ADD = null;     // { parentId, beforeId } サブタスク連続入力中の位置
+let DRAG_ID = '';
+let BUSY = false;
 const priorityHelper = createPriorityHelper({
   getValidations: () => VALIDATIONS,
   defaultOptions: PRIORITY_DEFAULT_OPTIONS,
 });
-const getPriorityOptions = () => priorityHelper.getOptions();
-const getDefaultPriorityValue = () => priorityHelper.getDefaultValue();
-const applyPriorityOptions = (selectEl, currentValue, preferDefault = false) => (
-  priorityHelper.applyOptions(selectEl, currentValue, preferDefault)
-);
 
 const WORKLOAD_IN_PROGRESS_KEYWORDS = ['進行', '作業中', 'inprogress', 'wip'];
 const WORKLOAD_HEAVY_THRESHOLD = 5;
-const GROUP_CONTEXT_MENU_ID = 'group-context-menu';
-let GROUP_CONTEXT_STATE = null;
+const CONTEXT_MENU_ID = 'wbs-context-menu';
+const COLLAPSE_STORAGE_KEY = 'taskList.collapsed';
 
 const STATUS_CLASS_MAP = new Map([
   ['進行中', 'status-pill--in-progress'],
@@ -96,7 +89,7 @@ const pageBase = typeof createTaskPageBase === 'function'
   ? createTaskPageBase({
     viewKey: 'kanban-list',
     headerOptions: {
-      title: 'タスク・リスト',
+      title: 'WBS・タスクリスト',
       currentView: 'list',
       onAdd: () => openCreate(),
       onSave: () => handleSaveToExcel(),
@@ -119,7 +112,7 @@ const pageBase = typeof createTaskPageBase === 'function'
   })
   : {
     headerController: window.TaskAppHeader?.initHeader?.({
-      title: 'タスク・リスト',
+      title: 'WBS・タスクリスト',
       currentView: 'list',
       onAdd: () => openCreate(),
       onSave: () => handleSaveToExcel(),
@@ -158,12 +151,7 @@ if (typeof createExcelSyncHandlers === 'function') {
         VALIDATIONS = snapshot.validations;
       }
 
-      filterController?.updateData({
-        tasks: TASKS,
-        statuses: STATUSES,
-        validations: VALIDATIONS,
-        preserveStatusSelection: true,
-      });
+      refreshFilterData();
 
       if (typeof closeModal === 'function') {
         closeModal();
@@ -182,18 +170,26 @@ function updateHeaderDueSummary(tasks) {
   }
 }
 
+function refreshFilterData(preserve = true) {
+  filterController?.updateData({
+    tasks: TASKS,
+    statuses: STATUSES,
+    validations: VALIDATIONS,
+    preserveStatusSelection: preserve,
+  });
+}
+
 const STATUS_SORT_SEQUENCE = ['', UNSET_STATUS_LABEL, '未着手', '進行中', '完了', '保留中'];
 
 const TABLE_COLUMN_CONFIG = [
-  { key: 'no', label: 'No', width: 70, minWidth: 60, sortable: true },
-  { key: 'major', label: '大分類', width: 160, minWidth: 120, sortable: true },
-  { key: 'minor', label: '中分類', width: 160, minWidth: 120, sortable: true },
-  { key: 'task', label: 'タスク', sortable: true, className: 'col-task', minWidth: 260 },
-  { key: 'status', label: 'ステータス', width: 160, minWidth: 140, sortable: true },
-  { key: 'assignee', label: '担当者', width: 160, minWidth: 140, sortable: true },
-  { key: 'priority', label: '優先度', width: 140, minWidth: 120, sortable: true },
-  { key: 'due', label: '期限', width: 160, minWidth: 140, sortable: true },
-  { key: 'notes', label: '備考', sortable: false, className: 'col-notes', minWidth: 280 }
+  { key: 'wbs', label: 'WBS', width: 90, minWidth: 70, sortable: false },
+  { key: 'task', label: 'タスク', sortable: true, className: 'col-task', width: 380, minWidth: 260 },
+  { key: 'progress', label: '進捗', width: 150, minWidth: 120, sortable: true },
+  { key: 'status', label: 'ステータス', width: 140, minWidth: 120, sortable: true },
+  { key: 'assignee', label: '担当者', width: 140, minWidth: 110, sortable: true },
+  { key: 'priority', label: '優先度', width: 120, minWidth: 100, sortable: true },
+  { key: 'due', label: '期限', width: 190, minWidth: 140, sortable: true },
+  { key: 'notes', label: '備考', sortable: false, className: 'col-notes', minWidth: 240 }
 ];
 
 const COLUMN_CONFIG_BY_KEY = new Map();
@@ -353,314 +349,6 @@ function saveColumnWidths() {
   }
 }
 
-let SORT_STATE = [];
-
-function normalizedText(value) {
-  if (value === null || value === undefined) return '';
-  return String(value).trim();
-}
-
-function compareLocaleStrings(a, b) {
-  if (!a && !b) return 0;
-  if (!a) return 1;
-  if (!b) return -1;
-  return a.localeCompare(b, 'ja');
-}
-
-function normalizeCategoryValue(value) {
-  return String(value ?? '').trim();
-}
-
-function buildGroupedTaskList(tasks) {
-  const majorGroups = [];
-  const majorMap = new Map();
-
-  tasks.forEach(task => {
-    const majorRaw = normalizeCategoryValue(task?.大分類);
-    const minorRaw = normalizeCategoryValue(task?.中分類);
-    const majorKey = majorRaw || MAJOR_EMPTY_KEY;
-    const minorKey = minorRaw || MINOR_EMPTY_KEY;
-    const majorLabel = majorRaw || MAJOR_EMPTY_LABEL;
-    const minorLabel = minorRaw || MINOR_EMPTY_LABEL;
-
-    let majorGroup = majorMap.get(majorKey);
-    if (!majorGroup) {
-      majorGroup = {
-        key: majorKey,
-        label: majorLabel,
-        value: majorRaw,
-        minors: [],
-        minorMap: new Map(),
-      };
-      majorMap.set(majorKey, majorGroup);
-      majorGroups.push(majorGroup);
-    }
-
-    let minorGroup = majorGroup.minorMap.get(minorKey);
-    if (!minorGroup) {
-      minorGroup = {
-        key: minorKey,
-        label: minorLabel,
-        value: minorRaw,
-        tasks: [],
-      };
-      majorGroup.minorMap.set(minorKey, minorGroup);
-      majorGroup.minors.push(minorGroup);
-    }
-
-    minorGroup.tasks.push(task);
-  });
-
-  majorGroups.forEach(group => {
-    group.count = group.minors.reduce((sum, minor) => sum + minor.tasks.length, 0);
-    delete group.minorMap;
-  });
-
-  return majorGroups;
-}
-
-function createGroupRow(type, label, count, meta = {}) {
-  const row = document.createElement('tr');
-  row.classList.add('group-row');
-  row.classList.add(type === 'major' ? 'group-major' : 'group-minor');
-
-  const cell = document.createElement('td');
-  cell.colSpan = TABLE_COLUMN_CONFIG.length;
-  cell.classList.add('group-cell');
-
-  const title = document.createElement('span');
-  title.className = 'group-label';
-  title.textContent = label;
-  cell.appendChild(title);
-
-  if (typeof count === 'number' && Number.isFinite(count)) {
-    const countSpan = document.createElement('span');
-    countSpan.className = 'group-count';
-    countSpan.textContent = `（${count}件）`;
-    cell.appendChild(countSpan);
-  }
-
-  row.appendChild(cell);
-
-  if (meta.majorValue !== undefined) {
-    row.dataset.majorValue = meta.majorValue ?? '';
-  }
-  if (meta.minorValue !== undefined) {
-    row.dataset.minorValue = meta.minorValue ?? '';
-  }
-  row.dataset.groupType = type;
-  let suppressNextContextMenu = false;
-  const triggerContextMenu = (event) => {
-    showGroupContextMenu(event, {
-      type,
-      label,
-      majorValue: meta.majorValue ?? '',
-      minorValue: meta.minorValue,
-    });
-  };
-
-  row.addEventListener('contextmenu', (event) => {
-    if (suppressNextContextMenu) {
-      suppressNextContextMenu = false;
-      return;
-    }
-    triggerContextMenu(event);
-  });
-
-  const handleSecondaryPress = (event) => {
-    if (event.button !== 2) return;
-    suppressNextContextMenu = true;
-    triggerContextMenu(event);
-    window.setTimeout(() => {
-      suppressNextContextMenu = false;
-    }, 0);
-  };
-
-  if (window.PointerEvent) {
-    row.addEventListener('pointerdown', handleSecondaryPress);
-  } else {
-    row.addEventListener('mousedown', handleSecondaryPress);
-  }
-
-  return row;
-}
-
-function ensureGroupContextMenu() {
-  let menu = document.getElementById(GROUP_CONTEXT_MENU_ID);
-  if (menu) return menu;
-
-  menu = document.createElement('div');
-  menu.id = GROUP_CONTEXT_MENU_ID;
-  menu.className = 'group-context-menu';
-  menu.setAttribute('role', 'menu');
-  menu.setAttribute('aria-hidden', 'true');
-  menu.style.display = 'none';
-
-  const item = document.createElement('button');
-  item.type = 'button';
-  item.className = 'group-context-menu-item';
-  item.textContent = 'ここの分類へタスク追加';
-  item.addEventListener('click', () => {
-    if (!GROUP_CONTEXT_STATE) return;
-    const { majorValue, minorValue } = GROUP_CONTEXT_STATE;
-    hideGroupContextMenu();
-    openCreate({
-      major: majorValue,
-      minor: minorValue,
-    });
-  });
-
-  menu.appendChild(item);
-  document.body.appendChild(menu);
-
-  return menu;
-}
-
-function hideGroupContextMenu() {
-  const menu = document.getElementById(GROUP_CONTEXT_MENU_ID);
-  if (menu) {
-    menu.classList.remove('is-visible');
-    menu.setAttribute('aria-hidden', 'true');
-    menu.style.left = '';
-    menu.style.top = '';
-    menu.style.display = 'none';
-  }
-  GROUP_CONTEXT_STATE = null;
-}
-
-function positionContextMenu(menu, x, y) {
-  const width = menu.offsetWidth || 0;
-  const height = menu.offsetHeight || 0;
-  let left = x;
-  let top = y;
-
-  const viewportWidth = window.innerWidth || document.documentElement.clientWidth || 0;
-  const viewportHeight = window.innerHeight || document.documentElement.clientHeight || 0;
-
-  if (left + width > viewportWidth) {
-    left = Math.max(0, viewportWidth - width - 8);
-  }
-  if (top + height > viewportHeight) {
-    top = Math.max(0, viewportHeight - height - 8);
-  }
-
-  menu.style.left = `${left}px`;
-  menu.style.top = `${top}px`;
-}
-
-function showGroupContextMenu(event, context) {
-  event.preventDefault();
-  event.stopPropagation();
-  hideGroupContextMenu();
-  const menu = ensureGroupContextMenu();
-  GROUP_CONTEXT_STATE = context;
-  menu.classList.add('is-visible');
-  menu.setAttribute('aria-hidden', 'false');
-
-  // ensure menu has dimensions before positioning
-  menu.style.left = '-9999px';
-  menu.style.top = '-9999px';
-  menu.style.display = 'block';
-  const clientX = event.clientX ?? (event.pageX - (window.scrollX || window.pageXOffset || 0));
-  const clientY = event.clientY ?? (event.pageY - (window.scrollY || window.pageYOffset || 0));
-  positionContextMenu(menu, clientX, clientY);
-}
-
-document.addEventListener('click', (event) => {
-  const menu = document.getElementById(GROUP_CONTEXT_MENU_ID);
-  if (!menu) return;
-  if (menu.contains(event.target)) return;
-  hideGroupContextMenu();
-});
-
-document.addEventListener('scroll', hideGroupContextMenu, true);
-window.addEventListener('blur', hideGroupContextMenu);
-window.addEventListener('resize', hideGroupContextMenu);
-
-function statusSortWeight(name) {
-  const normalized = normalizeStatusLabel(name);
-  const idx = STATUS_SORT_SEQUENCE.indexOf(normalized);
-  if (idx >= 0) return idx;
-  const trimmed = normalizedText(name);
-  const legacyIdx = STATUS_SORT_SEQUENCE.indexOf(trimmed);
-  return legacyIdx >= 0 ? legacyIdx : 100;
-}
-
-function compareStatusValues(a, b) {
-  const sa = normalizeStatusLabel(a?.ステータス);
-  const sb = normalizeStatusLabel(b?.ステータス);
-  const wa = statusSortWeight(sa);
-  const wb = statusSortWeight(sb);
-  if (wa !== wb) return wa - wb;
-  return sa.localeCompare(sb, 'ja');
-}
-
-function compareMajorValues(a, b) {
-  const ma = normalizedText(a?.大分類);
-  const mb = normalizedText(b?.大分類);
-  return compareLocaleStrings(ma, mb);
-}
-
-function compareMinorValues(a, b) {
-  const majorCmp = compareMajorValues(a, b);
-  if (majorCmp !== 0) return majorCmp;
-  const mina = normalizedText(a?.中分類);
-  const minb = normalizedText(b?.中分類);
-  return compareLocaleStrings(mina, minb);
-}
-
-function compareTaskValues(a, b) {
-  const ta = normalizedText(a?.タスク);
-  const tb = normalizedText(b?.タスク);
-  return compareLocaleStrings(ta, tb);
-}
-
-function compareAssigneeValues(a, b) {
-  const aa = normalizedText(a?.担当者);
-  const ab = normalizedText(b?.担当者);
-  return compareLocaleStrings(aa, ab);
-}
-
-function compareDueValues(a, b) {
-  const da = parseISO(a?.期限 || '');
-  const db = parseISO(b?.期限 || '');
-  if (da && db) {
-    const diff = da.getTime() - db.getTime();
-    if (diff !== 0) return diff;
-    return 0;
-  }
-  if (da) return -1;
-  if (db) return 1;
-  return 0;
-}
-
-function compareNoValues(a, b) {
-  const sa = normalizedText(a?.No);
-  const sb = normalizedText(b?.No);
-  const na = Number(sa);
-  const nb = Number(sb);
-  const validA = sa !== '' && Number.isFinite(na);
-  const validB = sb !== '' && Number.isFinite(nb);
-  if (validA && validB) {
-    if (na !== nb) return na - nb;
-    return 0;
-  }
-  if (validA) return -1;
-  if (validB) return 1;
-  return sa.localeCompare(sb, 'ja');
-}
-
-const SORT_COMPARATORS = {
-  no: compareNoValues,
-  status: compareStatusValues,
-  major: compareMajorValues,
-  minor: compareMinorValues,
-  task: compareTaskValues,
-  assignee: compareAssigneeValues,
-  priority: (a, b) => comparePriorityValues(a?.優先度, b?.優先度),
-  due: compareDueValues,
-};
-
 function getEffectiveColumnWidth(columnKey) {
   const column = COLUMN_CONFIG_BY_KEY.get(columnKey);
   const stored = getStoredColumnWidth(columnKey);
@@ -788,19 +476,96 @@ function handleColumnResizeEnd() {
   columnResizeState = null;
 }
 
-function defaultListComparator(a, b, statusOrder) {
-  const normalizedA = normalizeStatusLabel(a.ステータス);
-  const normalizedB = normalizeStatusLabel(b.ステータス);
-  const sa = statusOrder.has(normalizedA) ? statusOrder.get(normalizedA) : 999;
-  const sb = statusOrder.has(normalizedB) ? statusOrder.get(normalizedB) : 999;
-  if (sa !== sb) return sa - sb;
-  const due = compareDueValues(a, b);
-  if (due !== 0) return due;
-  const pri = comparePriorityValues(a.優先度, b.優先度);
-  if (pri !== 0) return pri;
-  return compareNoValues(a, b);
+let SORT_STATE = [];
+
+function normalizedText(value) {
+  if (value === null || value === undefined) return '';
+  return String(value).trim();
 }
 
+function compareLocaleStrings(a, b) {
+  if (!a && !b) return 0;
+  if (!a) return 1;
+  if (!b) return -1;
+  return a.localeCompare(b, 'ja');
+}
+
+function statusSortWeight(name) {
+  const normalized = normalizeStatusLabel(name);
+  const idx = STATUSES.indexOf(normalized);
+  if (idx >= 0) return idx;
+  const legacyIdx = STATUS_SORT_SEQUENCE.indexOf(normalized);
+  return legacyIdx >= 0 ? 50 + legacyIdx : 100;
+}
+
+function compareDueValues(a, b) {
+  const da = parseISO(effectiveDue(a));
+  const db = parseISO(effectiveDue(b));
+  if (da && db) return da.getTime() - db.getTime();
+  if (da) return -1;
+  if (db) return 1;
+  return 0;
+}
+
+const SORT_COMPARATORS = {
+  task: (a, b) => compareLocaleStrings(normalizedText(a?.タスク), normalizedText(b?.タスク)),
+  progress: (a, b) => (a?.progress?.ratio ?? 0) - (b?.progress?.ratio ?? 0),
+  status: (a, b) => {
+    const diff = statusSortWeight(a?.ステータス) - statusSortWeight(b?.ステータス);
+    if (diff !== 0) return diff;
+    return normalizeStatusLabel(a?.ステータス).localeCompare(normalizeStatusLabel(b?.ステータス), 'ja');
+  },
+  assignee: (a, b) => compareLocaleStrings(normalizedText(a?.担当者), normalizedText(b?.担当者)),
+  priority: (a, b) => comparePriorityValues(a?.優先度, b?.優先度),
+  due: compareDueValues,
+};
+
+/** 自身に期限が無い親タスクは、配下で最も遅い期限を期限とみなす */
+function effectiveDue(task) {
+  return String(task?.期限 || task?.rollupDue || '');
+}
+
+/* ===================== 折りたたみ状態 ===================== */
+let COLLAPSED = loadCollapsed();
+
+function loadCollapsed() {
+  try {
+    const raw = window.localStorage?.getItem(COLLAPSE_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return new Set(Array.isArray(parsed) ? parsed.map(String) : []);
+  } catch (_) {
+    return new Set();
+  }
+}
+
+function saveCollapsed() {
+  try {
+    window.localStorage?.setItem(COLLAPSE_STORAGE_KEY, JSON.stringify(Array.from(COLLAPSED)));
+  } catch (_) { /* noop */ }
+}
+
+function setCollapsed(id, collapsed) {
+  if (!id) return;
+  if (collapsed) COLLAPSED.add(id); else COLLAPSED.delete(id);
+  saveCollapsed();
+  renderList();
+}
+
+function expandAll() {
+  COLLAPSED = new Set();
+  saveCollapsed();
+  renderList();
+}
+
+/** level 階層目 (1 始まり) まで表示する。0 はすべて折りたたむ */
+function expandToLevel(level) {
+  COLLAPSED = new Set(TASKS.filter(t => t.hasChildren && (t.level ?? 0) >= level - 1).map(t => t.id));
+  if (level <= 0) COLLAPSED = new Set(TASKS.filter(t => t.hasChildren).map(t => t.id));
+  saveCollapsed();
+  renderList();
+}
+
+/* ===================== データ読み込み ===================== */
 async function applyStateFromPayload(payload, options = {}) {
   const { preserveFilters = true, fallbackToApi = true } = options;
   const data = normalizeStatePayload(payload);
@@ -832,12 +597,7 @@ async function applyStateFromPayload(payload, options = {}) {
     ? snapshot.validations
     : VALIDATIONS;
 
-  filterController?.updateData({
-    tasks: TASKS,
-    statuses: STATUSES,
-    validations: VALIDATIONS,
-    preserveStatusSelection: preserveFilters,
-  });
+  refreshFilterData(preserveFilters);
   renderList();
 }
 
@@ -884,32 +644,105 @@ async function init(force = false) {
   await applyStateFromPayload(payload, { preserveFilters: true, fallbackToApi: true });
 }
 
+/** 構造を変える API 呼び出しを行い、一覧を取り直して再描画する */
+async function runTreeOperation(label, fn, { select } = {}) {
+  if (BUSY) return null;
+  BUSY = true;
+  try {
+    const result = await fn();
+    TASKS = await refetchTasks(api, TASKS);
+    if (select) SELECTED_ID = String(select);
+    else if (result && result.id) SELECTED_ID = String(result.id);
+    refreshFilterData();
+    renderList();
+    return result;
+  } catch (err) {
+    window.showToast?.(`${label}できませんでした: ${err?.message || err}`, 'error', 4000);
+    return null;
+  } finally {
+    BUSY = false;
+  }
+}
+
+/* ===================== ツリー表示用の行を組み立てる ===================== */
+function buildVisibleRows() {
+  const matched = getFilteredTasks();
+  const entries = TaskTree.withAncestors(TASKS, matched);
+  const activeSorts = SORT_STATE.filter(entry => SORT_COMPARATORS[entry.key]);
+
+  // 表示対象を親ごとにまとめ、並べ替えは兄弟の中だけで行う (階層は崩さない)
+  const visibleIds = new Set(entries.map(e => e.task.id));
+  const contextIds = new Set(entries.filter(e => e.context).map(e => e.task.id));
+  const childrenOf = new Map();
+  entries.forEach(({ task }) => {
+    const pid = visibleIds.has(task.parentId) ? task.parentId : '';
+    if (!childrenOf.has(pid)) childrenOf.set(pid, []);
+    childrenOf.get(pid).push(task);
+  });
+  if (activeSorts.length > 0) {
+    childrenOf.forEach(list => list.sort((a, b) => {
+      for (const entry of activeSorts) {
+        const result = SORT_COMPARATORS[entry.key](a, b);
+        if (result !== 0) return entry.direction === 'asc' ? result : -result;
+      }
+      return 0;
+    }));
+  }
+
+  const rows = [];
+  const walk = (pid) => {
+    (childrenOf.get(pid) || []).forEach(task => {
+      rows.push({ task, context: contextIds.has(task.id) });
+      if (!COLLAPSED.has(task.id)) walk(task.id);
+    });
+  };
+  walk('');
+  return { rows, matched };
+}
+
 /* ===================== レンダリング ===================== */
 function renderList() {
   const container = document.getElementById('list-container');
   if (!container) return;
+  hideContextMenu();
 
-  const filtered = getFilteredTasks();
+  const scroller = document.getElementById('list-panel-scroll');
+  const prevScrollTop = scroller ? scroller.scrollTop : 0;
 
-  buildAssigneeWorkload(filtered);
+  const { rows, matched } = buildVisibleRows();
+  buildAssigneeWorkload(matched);
+  updateToolbarState();
 
   container.innerHTML = '';
 
-  if (filtered.length === 0) {
+  if (rows.length === 0 && !QUICK_ADD) {
     const empty = document.createElement('div');
     empty.className = 'empty-message';
-    empty.textContent = '該当するタスクはありません。';
+    if (TASKS.length === 0) {
+      empty.innerHTML = '';
+      const p = document.createElement('p');
+      p.textContent = 'タスクがありません。最上位のタスク (成果物・フェーズなど) を追加し、「＋」でサブタスクに分割していきましょう。';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn btn-success';
+      btn.textContent = '＋ 最上位のタスクを追加';
+      btn.addEventListener('click', () => startQuickAdd('', null));
+      empty.appendChild(p);
+      empty.appendChild(btn);
+    } else {
+      empty.textContent = '該当するタスクはありません。';
+    }
     container.appendChild(empty);
     updateHorizontalScrollbar(null);
-    updateHeaderDueSummary(filtered);
+    updateHeaderDueSummary(matched);
     return;
   }
 
-  const statusOrder = new Map();
-  STATUSES.forEach((s, idx) => { statusOrder.set(s, idx); });
-
   const table = document.createElement('table');
-  table.className = 'task-list';
+  table.className = 'task-list wbs-tree';
+  table.tabIndex = 0;
+  table.setAttribute('role', 'treegrid');
+  table.setAttribute('aria-label', 'WBS タスク一覧');
 
   const colgroup = document.createElement('colgroup');
   TABLE_COLUMN_CONFIG.forEach(col => {
@@ -935,6 +768,7 @@ function renderList() {
       th.classList.add('sortable');
       th.setAttribute('aria-sort', 'none');
       th.tabIndex = 0;
+      th.title = '同じ階層の中で並べ替えます';
       th.addEventListener('click', () => handleSortToggle(col.key));
       th.addEventListener('keydown', (ev) => {
         if (ev.key === 'Enter' || ev.key === ' ') {
@@ -962,142 +796,629 @@ function renderList() {
   applySortHeaderState(thead);
 
   const tbody = document.createElement('tbody');
-
-  const activeSorts = SORT_STATE.filter(entry => SORT_COMPARATORS[entry.key]);
-
-  const sortedTasks = filtered
-    .slice()
-    .sort((a, b) => {
-      if (activeSorts.length > 0) {
-        for (const entry of activeSorts) {
-          const comparator = SORT_COMPARATORS[entry.key];
-          if (!comparator) continue;
-          const result = comparator(a, b);
-          if (result !== 0) {
-            return entry.direction === 'asc' ? result : -result;
-          }
-        }
-      }
-      return defaultListComparator(a, b, statusOrder);
-    });
-
-  const createTaskRow = (task) => {
-    const tr = document.createElement('tr');
-    tr.dataset.no = String(task.No || '');
-    tr.addEventListener('dblclick', () => openEdit(task.No));
-
-    const noTd = document.createElement('td');
-    applyColumnBaseStyles(noTd, 'no');
-    noTd.textContent = task.No ? `#${task.No}` : '';
-    tr.appendChild(noTd);
-
-    const majorTd = document.createElement('td');
-    applyColumnBaseStyles(majorTd, 'major');
-    if ((task.大分類 || '').trim()) {
-      const badge = document.createElement('span');
-      badge.className = 'category-pill category-major';
-      badge.textContent = task.大分類.trim();
-      majorTd.appendChild(badge);
+  let quickAddInserted = false;
+  rows.forEach(({ task, context }, idx) => {
+    tbody.appendChild(createTaskRow(task, context));
+    if (QUICK_ADD && !quickAddInserted && shouldInsertQuickAddAfter(rows, idx)) {
+      tbody.appendChild(createQuickAddRow());
+      quickAddInserted = true;
     }
-    tr.appendChild(majorTd);
-
-    const minorTd = document.createElement('td');
-    applyColumnBaseStyles(minorTd, 'minor');
-    if ((task.中分類 || '').trim()) {
-      const badge = document.createElement('span');
-      badge.className = 'category-pill category-minor';
-      badge.textContent = task.中分類.trim();
-      minorTd.appendChild(badge);
-    }
-    tr.appendChild(minorTd);
-
-    const titleTd = document.createElement('td');
-    applyColumnBaseStyles(titleTd, 'task');
-    titleTd.classList.add('task-cell', 'col-task');
-    titleTd.textContent = task.タスク || '(無題)';
-    tr.appendChild(titleTd);
-
-    const statusTd = document.createElement('td');
-    applyColumnBaseStyles(statusTd, 'status');
-    const statusPill = document.createElement('span');
-    statusPill.className = 'status-pill';
-    const statusLabel = normalizeStatusLabel(task.ステータス);
-    statusPill.textContent = statusLabel;
-    const statusClass = STATUS_CLASS_MAP.get(statusLabel);
-    if (statusClass) {
-      statusPill.classList.add(statusClass);
-    }
-    statusTd.appendChild(statusPill);
-    tr.appendChild(statusTd);
-
-    const assigneeTd = document.createElement('td');
-    applyColumnBaseStyles(assigneeTd, 'assignee');
-    assigneeTd.textContent = (task.担当者 || '').trim();
-    tr.appendChild(assigneeTd);
-
-    const priorityTd = document.createElement('td');
-    applyColumnBaseStyles(priorityTd, 'priority');
-    if (task.優先度 !== undefined && task.優先度 !== null && String(task.優先度).trim() !== '') {
-      const pill = document.createElement('span');
-      pill.className = 'priority-pill';
-      pill.textContent = `優先度: ${task.優先度}`;
-      const priorityLevel = getPriorityLevel(task.優先度);
-      if (priorityLevel && priorityLevel !== 'unset' && priorityLevel !== 'custom') {
-        pill.classList.add(`priority-pill--${priorityLevel}`);
-      }
-      priorityTd.appendChild(pill);
-    }
-    tr.appendChild(priorityTd);
-
-    const dueTd = document.createElement('td');
-    applyColumnBaseStyles(dueTd, 'due');
-    if (task.期限) {
-      const due = document.createElement('span');
-      due.className = 'due-badge';
-      let label = task.期限;
-      const state = getDueState(task);
-      if (state) {
-        if (state.level === 'overdue') due.classList.add('due-overdue');
-        if (state.level === 'warning') due.classList.add('due-warning');
-        label += `（${state.label}）`;
-      }
-      due.textContent = label;
-      dueTd.appendChild(due);
-    }
-    tr.appendChild(dueTd);
-
-    const notesTd = document.createElement('td');
-    applyColumnBaseStyles(notesTd, 'notes');
-    notesTd.classList.add('notes-cell', 'col-notes');
-    notesTd.textContent = task.備考 || '';
-    tr.appendChild(notesTd);
-
-    return tr;
-  };
-
-  const groupedTasks = buildGroupedTaskList(sortedTasks);
-  groupedTasks.forEach(majorGroup => {
-    tbody.appendChild(createGroupRow('major', majorGroup.label, majorGroup.count, {
-      majorValue: majorGroup.value,
-    }));
-    majorGroup.minors.forEach(minorGroup => {
-      tbody.appendChild(createGroupRow('minor', minorGroup.label, minorGroup.tasks.length, {
-        majorValue: majorGroup.value,
-        minorValue: minorGroup.value,
-      }));
-      minorGroup.tasks.forEach(task => {
-        tbody.appendChild(createTaskRow(task));
-      });
-    });
   });
-
+  if (QUICK_ADD && !quickAddInserted) {
+    tbody.appendChild(createQuickAddRow());
+  }
   table.appendChild(tbody);
+  table.addEventListener('keydown', handleTableKeydown);
   container.appendChild(table);
 
+  if (scroller) scroller.scrollTop = prevScrollTop;
   updateHorizontalScrollbar(table);
-  updateHeaderDueSummary(filtered);
+  updateHeaderDueSummary(matched);
+
+  const quickInput = container.querySelector('.quick-add-input');
+  if (quickInput) {
+    quickInput.focus();
+  } else if (SELECTED_ID) {
+    const selectedRow = tbody.querySelector(`tr[data-id="${CSS.escape(SELECTED_ID)}"]`);
+    if (selectedRow && document.activeElement === document.body) {
+      table.focus({ preventScroll: true });
+    }
+  }
 }
 
+/** クイック追加の入力行を、追加先の親の配下 (表示上の最後の子孫) の直後に置く */
+function shouldInsertQuickAddAfter(rows, idx) {
+  const { parentId, beforeId } = QUICK_ADD;
+  const current = rows[idx].task;
+  const next = rows[idx + 1]?.task;
+  if (beforeId) {
+    return next ? next.id === beforeId : false;
+  }
+  if (!parentId) {
+    return !next;
+  }
+  const inSubtree = (task) => task && (task.id === parentId || (task.ancestorIds || []).includes(parentId));
+  return inSubtree(current) && !inSubtree(next);
+}
+
+function createTaskRow(task, context) {
+  const tr = document.createElement('tr');
+  tr.dataset.no = String(task.No || '');
+  tr.dataset.id = String(task.id || '');
+  tr.dataset.level = String(task.level ?? 0);
+  tr.classList.add(`wbs-level-${Math.min(task.level ?? 0, 5)}`);
+  tr.setAttribute('aria-level', String((task.level ?? 0) + 1));
+  if (task.hasChildren) {
+    tr.classList.add('is-parent');
+    tr.setAttribute('aria-expanded', COLLAPSED.has(task.id) ? 'false' : 'true');
+  }
+  if (context) tr.classList.add('is-context');
+  if (task.id === SELECTED_ID) tr.classList.add('is-selected');
+  tr.draggable = true;
+
+  tr.addEventListener('click', () => selectRow(task.id));
+  tr.addEventListener('dblclick', () => openEdit(task.No));
+  tr.addEventListener('contextmenu', (event) => {
+    event.preventDefault();
+    selectRow(task.id);
+    showContextMenu(event, task);
+  });
+  bindRowDragAndDrop(tr, task);
+
+  const wbsTd = document.createElement('td');
+  applyColumnBaseStyles(wbsTd, 'wbs');
+  wbsTd.classList.add('wbs-number');
+  wbsTd.textContent = task.wbs || '';
+  wbsTd.title = `No.${task.No}`;
+  tr.appendChild(wbsTd);
+
+  const titleTd = document.createElement('td');
+  applyColumnBaseStyles(titleTd, 'task');
+  titleTd.classList.add('task-cell', 'col-task');
+  const inner = document.createElement('div');
+  inner.className = 'tree-cell';
+  inner.style.setProperty('--wbs-level', String(task.level ?? 0));
+
+  const toggle = document.createElement('button');
+  toggle.type = 'button';
+  toggle.className = 'tree-toggle';
+  if (task.hasChildren) {
+    const collapsed = COLLAPSED.has(task.id);
+    toggle.textContent = collapsed ? '▸' : '▾';
+    toggle.title = collapsed ? '展開' : '折りたたむ';
+    toggle.setAttribute('aria-label', toggle.title);
+    toggle.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      setCollapsed(task.id, !COLLAPSED.has(task.id));
+    });
+  } else {
+    toggle.classList.add('is-leaf');
+    toggle.tabIndex = -1;
+    toggle.setAttribute('aria-hidden', 'true');
+  }
+  inner.appendChild(toggle);
+
+  const title = document.createElement('span');
+  title.className = 'tree-title';
+  title.textContent = task.タスク || '(無題)';
+  inner.appendChild(title);
+
+  if (task.hasChildren) {
+    const count = document.createElement('span');
+    count.className = 'tree-count';
+    count.textContent = `${task.childIds.length}`;
+    count.title = `直下のサブタスク ${task.childIds.length} 件`;
+    inner.appendChild(count);
+  }
+
+  const actions = document.createElement('span');
+  actions.className = 'row-actions';
+  actions.appendChild(createRowAction('＋', 'サブタスクを追加 (Ctrl+Enter)', () => startQuickAdd(task.id, null)));
+  actions.appendChild(createRowAction('⇤', '一段上げる (Shift+Tab)', () => outdentTask(task)));
+  actions.appendChild(createRowAction('⇥', '一段下げる (Tab)', () => indentTask(task)));
+  actions.appendChild(createRowAction('⋯', 'その他の操作', (ev) => showContextMenu(ev, task)));
+  inner.appendChild(actions);
+
+  titleTd.appendChild(inner);
+  tr.appendChild(titleTd);
+
+  const progressTd = document.createElement('td');
+  applyColumnBaseStyles(progressTd, 'progress');
+  if (task.hasChildren) {
+    progressTd.appendChild(renderProgress(task));
+  }
+  tr.appendChild(progressTd);
+
+  const statusTd = document.createElement('td');
+  applyColumnBaseStyles(statusTd, 'status');
+  const statusPill = document.createElement('span');
+  statusPill.className = 'status-pill';
+  const statusLabel = normalizeStatusLabel(task.ステータス);
+  statusPill.textContent = statusLabel;
+  const statusClass = STATUS_CLASS_MAP.get(statusLabel);
+  if (statusClass) {
+    statusPill.classList.add(statusClass);
+  }
+  statusTd.appendChild(statusPill);
+  tr.appendChild(statusTd);
+
+  const assigneeTd = document.createElement('td');
+  applyColumnBaseStyles(assigneeTd, 'assignee');
+  assigneeTd.textContent = (task.担当者 || '').trim();
+  tr.appendChild(assigneeTd);
+
+  const priorityTd = document.createElement('td');
+  applyColumnBaseStyles(priorityTd, 'priority');
+  if (task.優先度 !== undefined && task.優先度 !== null && String(task.優先度).trim() !== '') {
+    const pill = document.createElement('span');
+    pill.className = 'priority-pill';
+    pill.textContent = `${task.優先度}`;
+    const priorityLevel = getPriorityLevel(task.優先度);
+    if (priorityLevel && priorityLevel !== 'unset' && priorityLevel !== 'custom') {
+      pill.classList.add(`priority-pill--${priorityLevel}`);
+    }
+    priorityTd.appendChild(pill);
+  }
+  tr.appendChild(priorityTd);
+
+  const dueTd = document.createElement('td');
+  applyColumnBaseStyles(dueTd, 'due');
+  if (task.期限) {
+    const due = document.createElement('span');
+    due.className = 'due-badge';
+    let label = task.期限;
+    const state = getDueState(task);
+    if (state) {
+      if (state.level === 'overdue') due.classList.add('due-overdue');
+      if (state.level === 'warning') due.classList.add('due-warning');
+      label += `（${state.label}）`;
+    }
+    due.textContent = label;
+    dueTd.appendChild(due);
+    if (task.hasChildren && task.rollupDue && task.rollupDue > task.期限) {
+      const warn = document.createElement('div');
+      warn.className = 'due-rollup due-rollup--late';
+      warn.textContent = `配下の最遅: ${task.rollupDue}`;
+      warn.title = 'サブタスクの期限が、このタスクの期限を超えています';
+      dueTd.appendChild(warn);
+    }
+  } else if (task.hasChildren && task.rollupDue) {
+    const rollup = document.createElement('span');
+    rollup.className = 'due-rollup';
+    rollup.textContent = task.rollupStartDue && task.rollupStartDue !== task.rollupDue
+      ? `${task.rollupStartDue} 〜 ${task.rollupDue}`
+      : `〜 ${task.rollupDue}`;
+    rollup.title = '配下のタスクの期限から集計';
+    dueTd.appendChild(rollup);
+  }
+  tr.appendChild(dueTd);
+
+  const notesTd = document.createElement('td');
+  applyColumnBaseStyles(notesTd, 'notes');
+  notesTd.classList.add('notes-cell', 'col-notes');
+  notesTd.textContent = task.備考 || '';
+  tr.appendChild(notesTd);
+
+  return tr;
+}
+
+function createRowAction(label, title, handler) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'row-action';
+  btn.textContent = label;
+  btn.title = title;
+  btn.setAttribute('aria-label', title);
+  btn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    handler(ev);
+  });
+  btn.addEventListener('dblclick', ev => ev.stopPropagation());
+  return btn;
+}
+
+function renderProgress(task) {
+  const p = task.progress || { done: 0, total: 0, ratio: 0 };
+  const pct = Math.round((p.ratio || 0) * 100);
+  const wrap = document.createElement('div');
+  wrap.className = 'wbs-progress';
+  wrap.title = `配下の末端タスク ${p.total} 件中 ${p.done} 件完了`;
+  const bar = document.createElement('div');
+  bar.className = 'wbs-progress-bar';
+  const fill = document.createElement('div');
+  fill.className = 'wbs-progress-fill';
+  fill.style.width = `${pct}%`;
+  bar.appendChild(fill);
+  const label = document.createElement('span');
+  label.className = 'wbs-progress-label';
+  label.textContent = `${pct}% (${p.done}/${p.total})`;
+  wrap.appendChild(bar);
+  wrap.appendChild(label);
+  return wrap;
+}
+
+/* ===================== クイック追加 (タスクの分割) ===================== */
+function startQuickAdd(parentId, beforeId) {
+  QUICK_ADD = { parentId: parentId || '', beforeId: beforeId || '' };
+  if (parentId && COLLAPSED.has(parentId)) {
+    COLLAPSED.delete(parentId);
+    saveCollapsed();
+  }
+  renderList();
+}
+
+function stopQuickAdd() {
+  QUICK_ADD = null;
+  renderList();
+}
+
+function createQuickAddRow() {
+  const parent = QUICK_ADD.parentId ? TASKS.find(t => t.id === QUICK_ADD.parentId) : null;
+  const level = parent ? (parent.level ?? 0) + 1 : 0;
+  const tr = document.createElement('tr');
+  tr.className = 'quick-add-row';
+  const td = document.createElement('td');
+  td.colSpan = TABLE_COLUMN_CONFIG.length;
+  const inner = document.createElement('div');
+  inner.className = 'tree-cell quick-add-cell';
+  inner.style.setProperty('--wbs-level', String(level));
+  const wbsSpacer = document.createElement('span');
+  wbsSpacer.className = 'quick-add-target';
+  wbsSpacer.textContent = parent ? `「${parent.タスク}」のサブタスク:` : '最上位のタスク:';
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = 'quick-add-input';
+  input.placeholder = 'タスク名を入力して Enter（続けて入力できます / Esc で終了）';
+  const hint = document.createElement('span');
+  hint.className = 'quick-add-hint';
+  hint.textContent = 'Enter: 追加 / Esc: 終了';
+  input.addEventListener('keydown', async (ev) => {
+    if (ev.isComposing || ev.keyCode === 229) return;
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      stopQuickAdd();
+      return;
+    }
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      const title = input.value.trim();
+      if (!title) {
+        stopQuickAdd();
+        return;
+      }
+      const payload = {
+        タスク: title,
+        ステータス: STATUSES[0] || '未着手',
+        担当者: parent ? parent.担当者 || '' : '',
+        優先度: priorityHelper.getDefaultValue(),
+        parentId: QUICK_ADD.parentId,
+      };
+      if (QUICK_ADD.beforeId) payload.beforeId = QUICK_ADD.beforeId;
+      await runTreeOperation('追加', () => api.add_task(payload));
+    }
+  });
+  input.addEventListener('blur', () => {
+    window.setTimeout(() => {
+      if (QUICK_ADD && document.activeElement !== input && !input.value.trim() && !BUSY) {
+        stopQuickAdd();
+      }
+    }, 150);
+  });
+  inner.appendChild(wbsSpacer);
+  inner.appendChild(input);
+  inner.appendChild(hint);
+  td.appendChild(inner);
+  tr.appendChild(td);
+  return tr;
+}
+
+/* ===================== 階層操作 ===================== */
+function findTask(id) {
+  return TASKS.find(t => t.id === id) || null;
+}
+
+function siblingsOf(task) {
+  return TaskTree.build(TASKS).children(task.parentId || '');
+}
+
+function indentTask(task) {
+  return runTreeOperation('一段下げることが', () => api.indent_task(task.id), { select: task.id });
+}
+
+function outdentTask(task) {
+  return runTreeOperation('一段上げることが', () => api.outdent_task(task.id), { select: task.id });
+}
+
+function moveTaskBy(task, delta) {
+  const siblings = siblingsOf(task);
+  const idx = siblings.findIndex(t => t.id === task.id);
+  if (idx < 0) return null;
+  let before = null;
+  if (delta < 0) {
+    if (idx === 0) return null;
+    before = siblings[idx - 1].id;
+  } else {
+    if (idx >= siblings.length - 1) return null;
+    before = siblings[idx + 2]?.id || null;
+  }
+  return runTreeOperation('移動', () => api.move_task_node(task.id, task.parentId || null, before), { select: task.id });
+}
+
+async function deleteTask(task) {
+  const descendants = TaskTree.build(TASKS).descendantsOf(task.id).length;
+  const message = descendants > 0
+    ? `「${task.タスク}」と配下のタスク ${descendants} 件を削除しますか？`
+    : `「${task.タスク}」を削除しますか？`;
+  if (!window.confirm(message)) return;
+  const visible = buildVisibleRows().rows.map(r => r.task.id);
+  const idx = visible.indexOf(task.id);
+  const nextSelect = visible.slice(idx + 1).find(id => !(findTask(id)?.ancestorIds || []).includes(task.id))
+    || visible[idx - 1] || '';
+  await runTreeOperation('削除', async () => {
+    const ok = await api.delete_task(task.id);
+    if (!ok) throw new Error('対象が見つかりません');
+    return null;
+  }, { select: nextSelect });
+}
+
+/* ===================== 選択・キーボード操作 ===================== */
+function selectRow(id) {
+  SELECTED_ID = id || '';
+  document.querySelectorAll('#list-container tr.is-selected').forEach(tr => tr.classList.remove('is-selected'));
+  if (!SELECTED_ID) return;
+  const tr = document.querySelector(`#list-container tr[data-id="${CSS.escape(SELECTED_ID)}"]`);
+  if (tr) {
+    tr.classList.add('is-selected');
+    tr.scrollIntoView({ block: 'nearest' });
+  }
+}
+
+function handleTableKeydown(ev) {
+  if (ev.target && ev.target.closest('input, textarea, select')) return;
+  if (document.querySelector('.modal.open')) return;
+  const rows = buildVisibleRows().rows.map(r => r.task);
+  if (rows.length === 0) return;
+  let idx = rows.findIndex(t => t.id === SELECTED_ID);
+  const task = idx >= 0 ? rows[idx] : null;
+
+  const handled = () => { ev.preventDefault(); ev.stopPropagation(); };
+
+  if (ev.key === 'ArrowDown' && !ev.altKey) {
+    handled();
+    selectRow(rows[Math.min(rows.length - 1, idx + 1)]?.id);
+    return;
+  }
+  if (ev.key === 'ArrowUp' && !ev.altKey) {
+    handled();
+    selectRow(rows[Math.max(0, idx - 1)]?.id);
+    return;
+  }
+  if (!task) return;
+  if (ev.key === 'ArrowRight') {
+    handled();
+    if (task.hasChildren && COLLAPSED.has(task.id)) setCollapsed(task.id, false);
+    else if (task.hasChildren) selectRow(rows[idx + 1]?.id);
+  } else if (ev.key === 'ArrowLeft') {
+    handled();
+    if (task.hasChildren && !COLLAPSED.has(task.id)) setCollapsed(task.id, true);
+    else if (task.parentId) selectRow(task.parentId);
+  } else if (ev.key === 'Tab') {
+    handled();
+    if (ev.shiftKey) outdentTask(task); else indentTask(task);
+  } else if (ev.altKey && (ev.key === 'ArrowUp' || ev.key === 'ArrowDown')) {
+    handled();
+    moveTaskBy(task, ev.key === 'ArrowUp' ? -1 : 1);
+  } else if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) {
+    handled();
+    startQuickAdd(task.id, null);
+  } else if (ev.key === 'Enter') {
+    handled();
+    openEdit(task.No);
+  } else if (ev.key === 'Insert') {
+    handled();
+    const next = siblingsOf(task).find((t, i, arr) => arr[i - 1]?.id === task.id);
+    startQuickAdd(task.parentId || '', next ? next.id : null);
+  } else if (ev.key === 'Delete') {
+    handled();
+    deleteTask(task);
+  }
+}
+
+/* ===================== ドラッグ＆ドロップで構造を変更 ===================== */
+const DROP_CLASSES = ['drop-before', 'drop-after', 'drop-inside'];
+
+function dropPosition(tr, event) {
+  const rect = tr.getBoundingClientRect();
+  const y = event.clientY - rect.top;
+  if (y < rect.height * 0.28) return 'before';
+  if (y > rect.height * 0.72) return 'after';
+  return 'inside';
+}
+
+function canDrop(dragId, target) {
+  if (!dragId || !target || dragId === target.id) return false;
+  return !(target.ancestorIds || []).includes(dragId);
+}
+
+function clearDropMarkers() {
+  document.querySelectorAll('#list-container tr.drop-before, #list-container tr.drop-after, #list-container tr.drop-inside')
+    .forEach(tr => tr.classList.remove(...DROP_CLASSES));
+}
+
+function bindRowDragAndDrop(tr, task) {
+  tr.addEventListener('dragstart', (ev) => {
+    DRAG_ID = task.id;
+    ev.dataTransfer.effectAllowed = 'move';
+    ev.dataTransfer.setData('text/plain', task.id);
+    tr.classList.add('is-dragging');
+  });
+  tr.addEventListener('dragend', () => {
+    DRAG_ID = '';
+    tr.classList.remove('is-dragging');
+    clearDropMarkers();
+  });
+  tr.addEventListener('dragover', (ev) => {
+    if (!canDrop(DRAG_ID, task)) return;
+    ev.preventDefault();
+    ev.dataTransfer.dropEffect = 'move';
+    const pos = dropPosition(tr, ev);
+    if (!tr.classList.contains(`drop-${pos}`)) {
+      clearDropMarkers();
+      tr.classList.add(`drop-${pos}`);
+    }
+  });
+  tr.addEventListener('dragleave', (ev) => {
+    if (!tr.contains(ev.relatedTarget)) tr.classList.remove(...DROP_CLASSES);
+  });
+  tr.addEventListener('drop', async (ev) => {
+    ev.preventDefault();
+    const dragId = DRAG_ID || ev.dataTransfer.getData('text/plain');
+    clearDropMarkers();
+    if (!canDrop(dragId, task)) return;
+    const pos = dropPosition(tr, ev);
+    if (pos === 'inside') {
+      if (COLLAPSED.has(task.id)) { COLLAPSED.delete(task.id); saveCollapsed(); }
+      await runTreeOperation('移動', () => api.move_task_node(dragId, task.id, null), { select: dragId });
+      return;
+    }
+    let before = task.id;
+    if (pos === 'after') {
+      const siblings = siblingsOf(task).filter(t => t.id !== dragId);
+      const idx = siblings.findIndex(t => t.id === task.id);
+      before = siblings[idx + 1]?.id || null;
+    }
+    await runTreeOperation('移動', () => api.move_task_node(dragId, task.parentId || null, before), { select: dragId });
+  });
+}
+
+/* ===================== コンテキストメニュー ===================== */
+function ensureContextMenu() {
+  let menu = document.getElementById(CONTEXT_MENU_ID);
+  if (menu) return menu;
+  menu = document.createElement('div');
+  menu.id = CONTEXT_MENU_ID;
+  menu.className = 'group-context-menu';
+  menu.setAttribute('role', 'menu');
+  menu.setAttribute('aria-hidden', 'true');
+  menu.style.display = 'none';
+  document.body.appendChild(menu);
+  return menu;
+}
+
+function hideContextMenu() {
+  const menu = document.getElementById(CONTEXT_MENU_ID);
+  if (!menu) return;
+  menu.classList.remove('is-visible');
+  menu.setAttribute('aria-hidden', 'true');
+  menu.style.display = 'none';
+}
+
+function showContextMenu(event, task) {
+  event.preventDefault();
+  event.stopPropagation();
+  const menu = ensureContextMenu();
+  menu.innerHTML = '';
+  const siblings = siblingsOf(task);
+  const idx = siblings.findIndex(t => t.id === task.id);
+  const items = [
+    ['＋ サブタスクを追加（連続入力）', () => startQuickAdd(task.id, null)],
+    ['＋ サブタスクを詳細入力で追加…', () => taskModal.openCreateChild(task.id)],
+    ['＋ 直後に同じ階層のタスクを追加', () => startQuickAdd(task.parentId || '', siblings[idx + 1]?.id || null)],
+    null,
+    ['⇥ 一段下げる（直前のタスクの配下へ）', () => indentTask(task), idx <= 0],
+    ['⇤ 一段上げる（親と同じ階層へ）', () => outdentTask(task), !task.parentId],
+    ['↑ 上へ移動', () => moveTaskBy(task, -1), idx <= 0],
+    ['↓ 下へ移動', () => moveTaskBy(task, 1), idx >= siblings.length - 1],
+    null,
+    ['このタスクの配下だけを表示', () => focusScope(task), !task.hasChildren],
+    ['編集…', () => openEdit(task.No)],
+    ['削除（配下のタスクも含む）', () => deleteTask(task)],
+  ];
+  items.forEach(item => {
+    if (!item) {
+      const sep = document.createElement('div');
+      sep.className = 'group-context-menu-sep';
+      menu.appendChild(sep);
+      return;
+    }
+    const [label, handler, disabled] = item;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'group-context-menu-item';
+    btn.textContent = label;
+    btn.disabled = Boolean(disabled);
+    btn.addEventListener('click', () => {
+      hideContextMenu();
+      handler();
+    });
+    menu.appendChild(btn);
+  });
+  menu.classList.add('is-visible');
+  menu.setAttribute('aria-hidden', 'false');
+  menu.style.left = '-9999px';
+  menu.style.top = '-9999px';
+  menu.style.display = 'block';
+  const width = menu.offsetWidth || 0;
+  const height = menu.offsetHeight || 0;
+  const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+  const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+  const left = Math.min(event.clientX ?? 0, Math.max(0, vw - width - 8));
+  const top = Math.min(event.clientY ?? 0, Math.max(0, vh - height - 8));
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+}
+
+function focusScope(task) {
+  const select = document.getElementById('flt-scope');
+  if (!select) return;
+  select.value = task.id;
+  select.dispatchEvent(new Event('change'));
+}
+
+document.addEventListener('click', (event) => {
+  const menu = document.getElementById(CONTEXT_MENU_ID);
+  if (!menu || menu.contains(event.target)) return;
+  hideContextMenu();
+});
+document.addEventListener('scroll', hideContextMenu, true);
+window.addEventListener('blur', hideContextMenu);
+window.addEventListener('resize', hideContextMenu);
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape') hideContextMenu();
+});
+
+/* ===================== ツールバー (展開レベル) ===================== */
+function setupTreeToolbar() {
+  const bar = document.getElementById('wbs-toolbar');
+  if (!bar || bar.dataset.bound === '1') return;
+  bar.dataset.bound = '1';
+  bar.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('[data-wbs-action]');
+    if (!btn) return;
+    const action = btn.dataset.wbsAction;
+    if (action === 'expand-all') expandAll();
+    else if (action === 'collapse-all') expandToLevel(0);
+    else if (action === 'level') expandToLevel(Number(btn.dataset.level) || 1);
+    else if (action === 'add-root') startQuickAdd('', null);
+    else if (action === 'clear-sort') { SORT_STATE = []; renderList(); }
+  });
+}
+
+function updateToolbarState() {
+  const stats = document.getElementById('wbs-toolbar-stats');
+  if (stats) {
+    const leaves = TASKS.filter(t => !t.hasChildren);
+    const done = leaves.filter(t => TaskTree.isDone(t.ステータス)).length;
+    const depth = TASKS.reduce((max, t) => Math.max(max, (t.level ?? 0) + 1), 0);
+    stats.textContent = TASKS.length
+      ? `全 ${TASKS.length} 件（末端 ${leaves.length} 件・完了 ${done} 件 / 階層 ${depth} 段）`
+      : '';
+  }
+  const clearSort = document.querySelector('[data-wbs-action="clear-sort"]');
+  if (clearSort) clearSort.hidden = SORT_STATE.length === 0;
+}
+
+setupTreeToolbar();
 
 function buildAssigneeWorkload(tasks) {
   const list = Array.isArray(tasks) ? tasks : [];
@@ -1106,7 +1427,6 @@ function buildAssigneeWorkload(tasks) {
     overall: Array.isArray(TASKS) ? TASKS.length : list.length,
   });
 }
-
 
 function handleSortToggle(columnKey) {
   const column = COLUMN_CONFIG_BY_KEY.get(columnKey);
@@ -1152,112 +1472,7 @@ function applySortHeaderState(thead) {
   });
 }
 
-
-function uniqAssignees() {
-  const set = new Set();
-  TASKS.forEach(t => { if ((t.担当者 || '').trim()) set.add(t.担当者.trim()); });
-  return Array.from(set).sort((a, b) => a.localeCompare(b, 'ja'));
-}
-
-function collectCategoryOptions() {
-  const majorMap = new Map();
-  const looseMinors = new Set();
-
-  const ensureMajor = (name) => {
-    const text = String(name ?? '').trim();
-    if (!text) return null;
-    if (!majorMap.has(text)) {
-      majorMap.set(text, new Set());
-    }
-    return majorMap.get(text);
-  };
-
-  if (Array.isArray(TASKS)) {
-    TASKS.forEach(task => {
-      const major = String(task?.大分類 ?? '').trim();
-      const minor = String(task?.中分類 ?? '').trim();
-      if (major) {
-        const set = ensureMajor(major);
-        if (minor && set) {
-          set.add(minor);
-        }
-      } else if (minor) {
-        looseMinors.add(minor);
-      }
-    });
-  }
-
-  const validatedMajors = Array.isArray(VALIDATIONS['大分類']) ? VALIDATIONS['大分類'] : [];
-  validatedMajors.forEach(name => {
-    ensureMajor(name);
-  });
-
-  const validatedMinors = Array.isArray(VALIDATIONS['中分類']) ? VALIDATIONS['中分類'] : [];
-  validatedMinors.forEach(name => {
-    const text = String(name ?? '').trim();
-    if (!text) return;
-    let assigned = false;
-    majorMap.forEach(set => {
-      if (set.has(text)) assigned = true;
-    });
-    if (!assigned) {
-      looseMinors.add(text);
-    }
-  });
-
-  const majorList = Array.from(majorMap.keys()).sort((a, b) => a.localeCompare(b, 'ja'));
-  const minorMap = new Map();
-  majorList.forEach(major => {
-    const minors = Array.from(majorMap.get(major) ?? new Set())
-      .sort((a, b) => a.localeCompare(b, 'ja'));
-    minorMap.set(major, minors);
-  });
-
-  const allMinorsSet = new Set();
-  minorMap.forEach(list => {
-    list.forEach(value => allMinorsSet.add(value));
-  });
-  looseMinors.forEach(value => allMinorsSet.add(value));
-
-  const allMinors = Array.from(allMinorsSet).sort((a, b) => a.localeCompare(b, 'ja'));
-
-  return { majorList, minorMap, allMinors };
-}
-
-const PRIORITY_LABEL_ORDER = new Map([
-  ['最優先', 0],
-  ['緊急', 0],
-  ['高', 0],
-  ['High', 0],
-  ['中', 1],
-  ['Medium', 1],
-  ['低', 2],
-  ['Low', 2],
-  ['通常', 3],
-  ['Normal', 3],
-  ['後回し', 4],
-  ['Low Priority', 4],
-]);
-
-function prioritySortKey(value) {
-  if (value === null || value === undefined) return { weight: 1001, label: '' };
-  if (typeof value === 'number' && !Number.isNaN(value)) return { weight: value, label: '' };
-  const str = String(value).trim();
-  if (!str) return { weight: 1001, label: '' };
-  const num = Number(str);
-  if (!Number.isNaN(num)) return { weight: num, label: '' };
-  if (PRIORITY_LABEL_ORDER.has(str)) return { weight: PRIORITY_LABEL_ORDER.get(str), label: '' };
-  return { weight: 1000, label: str };
-}
-
-function comparePriorityValues(a, b) {
-  const ka = prioritySortKey(a);
-  const kb = prioritySortKey(b);
-  if (ka.weight !== kb.weight) return ka.weight - kb.weight;
-  return ka.label.localeCompare(kb.label, 'ja');
-}
-
-/* ===================== ツールバー ===================== */
+/* ===================== Excel 同期 ===================== */
 function handleSaveToExcel() {
   if (excelSyncHandlers?.handleSaveToExcel) {
     return excelSyncHandlers.handleSaveToExcel();
@@ -1276,7 +1491,6 @@ async function handleReloadFromExcel() {
   });
 }
 
-/* ===================== 入力規則モーダル ===================== */
 function openValidationModal(options = {}) {
   if (!excelSyncHandlers?.openValidationModal) return;
   excelSyncHandlers.openValidationModal({
@@ -1290,250 +1504,32 @@ function getFilteredTasks() {
   return filterController?.applyFilters(TASKS) ?? TASKS;
 }
 
-
 /* ===================== モーダル: 追加/編集 ===================== */
-function openCreate(defaults = {}) {
-  hideGroupContextMenu();
-  CURRENT_EDIT = null;
-  openModal({
-    No: '',
-    ステータス: STATUSES[0] || '未着手',
-    大分類: defaults.major !== undefined ? (defaults.major || '') : '',
-    中分類: defaults.minor !== undefined ? (defaults.minor || '') : '',
-    タスク: '',
-    担当者: '',
-    優先度: getDefaultPriorityValue(),
-    期限: '',
-    備考: ''
-  }, { mode: 'create' });
-}
-function openEdit(no) {
-  const t = TASKS.find(x => x.No === no);
-  if (!t) return;
-  CURRENT_EDIT = no;
-  openModal(t, { mode: 'edit' });
-}
-
-function setupCategoryInputSuggestions(fmajor, fminor) {
-  const majorListEl = document.getElementById('modal-major-list');
-  const minorListEl = document.getElementById('modal-minor-list');
-  if (!majorListEl && !minorListEl) return;
-
-  const { majorList, minorMap, allMinors } = collectCategoryOptions();
-
-  const fillOptions = (datalist, values) => {
-    if (!datalist) return;
-    datalist.innerHTML = '';
-    if (!Array.isArray(values)) return;
-    const seen = new Set();
-    values.forEach(value => {
-      const text = String(value ?? '').trim();
-      if (!text || seen.has(text)) return;
-      seen.add(text);
-      const opt = document.createElement('option');
-      opt.value = text;
-      datalist.appendChild(opt);
-    });
-  };
-
-  fillOptions(majorListEl, majorList);
-
-  const fallbackMinors = Array.isArray(allMinors) ? allMinors : [];
-  const updateMinorOptions = () => {
-    if (!minorListEl) return;
-    const majorValue = String(fmajor?.value ?? '').trim();
-    let candidates = fallbackMinors;
-    if (majorValue && minorMap.has(majorValue)) {
-      const list = minorMap.get(majorValue) || [];
-      if (Array.isArray(list) && list.length > 0) {
-        candidates = list;
-      }
-    }
-    fillOptions(minorListEl, candidates);
-  };
-
-  updateMinorOptions();
-
-  if (fmajor && minorListEl) {
-    if (typeof fmajor.__minorListHandler === 'function') {
-      fmajor.removeEventListener('input', fmajor.__minorListHandler);
-      fmajor.removeEventListener('change', fmajor.__minorListHandler);
-    }
-    const handler = () => updateMinorOptions();
-    fmajor.__minorListHandler = handler;
-    fmajor.addEventListener('input', handler);
-    fmajor.addEventListener('change', handler);
-  }
-
-  if (fminor && minorListEl) {
-    if (typeof fminor.__minorListRefresh === 'function') {
-      fminor.removeEventListener('focus', fminor.__minorListRefresh);
-    }
-    const refresh = () => updateMinorOptions();
-    fminor.__minorListRefresh = refresh;
-    fminor.addEventListener('focus', refresh);
-  }
-}
-
-function setupAssigneeInputSuggestions(fassignee) {
-  const datalist = document.getElementById('modal-assignee-list');
-  if (!fassignee || !datalist) return;
-
-  const candidates = Array.isArray(TASKS) ? uniqAssignees() : [];
-  const seen = new Set();
-  datalist.innerHTML = '';
-
-  candidates.forEach(name => {
-    const text = String(name ?? '').trim();
-    if (!text || seen.has(text)) return;
-    seen.add(text);
-    const opt = document.createElement('option');
-    opt.value = text;
-    datalist.appendChild(opt);
-  });
-
-  const current = String(fassignee.value ?? '').trim();
-  if (current && !seen.has(current)) {
-    const opt = document.createElement('option');
-    opt.value = current;
-    datalist.appendChild(opt);
-    seen.add(current);
-  }
-
-  fassignee.setAttribute('list', datalist.id);
-}
-
-function openModal(task, { mode }) {
-  const modal = document.getElementById('modal');
-  const title = document.getElementById('modal-title');
-  const fno = document.getElementById('f-no');
-  const fstat = document.getElementById('f-status');
-  const fmajor = document.getElementById('f-major');
-  const fminor = document.getElementById('f-minor');
-  const fttl = document.getElementById('f-title');
-  const fwho = document.getElementById('f-assignee');
-  const fprio = document.getElementById('f-priority');
-  const fdue = document.getElementById('f-due');
-  const fnote = document.getElementById('f-notes');
-  const btnDelete = document.getElementById('btn-delete');
-
-  title.textContent = mode === 'create' ? 'タスク追加' : 'タスク編集';
-
-  // ステータス選択肢
-  fstat.innerHTML = '';
-  STATUSES.forEach(s => {
-    const opt = document.createElement('option');
-    opt.value = s; opt.textContent = s;
-    fstat.appendChild(opt);
-  });
-
-  fno.value = task.No ?? '';
-  fstat.value = task.ステータス || STATUSES[0] || '未着手';
-  if (fmajor) fmajor.value = task.大分類 || '';
-  if (fminor) fminor.value = task.中分類 || '';
-  setupCategoryInputSuggestions(fmajor, fminor);
-  fttl.value = task.タスク || '';
-  fwho.value = task.担当者 || '';
-  setupAssigneeInputSuggestions(fwho);
-  applyPriorityOptions(fprio, task.優先度, mode === 'create');
-  fdue.value = (task.期限 || '').slice(0, 10);
-  fnote.value = task.備考 || '';
-
-  btnDelete.style.display = (mode === 'edit') ? 'inline-flex' : 'none';
-
-  // ハンドラ
-  document.getElementById('btn-close').onclick = closeModal;
-  document.getElementById('btn-cancel').onclick = closeModal;
-  btnDelete.onclick = async () => {
-    if (!CURRENT_EDIT) return;
-    if (!confirm('削除しますか？')) return;
-    try {
-      const ok = await api.delete_task(CURRENT_EDIT);
-      if (ok) {
-        if (typeof api.get_tasks === 'function') {
-          TASKS = sanitizeTaskList(await api.get_tasks());
-        } else {
-          const remaining = TASKS
-            .filter(x => x.No !== CURRENT_EDIT);
-          TASKS = sanitizeTaskList(remaining);
-        }
-        CURRENT_EDIT = null;
-        closeModal();
-        filterController?.updateData({
-          tasks: TASKS,
-          statuses: STATUSES,
-          validations: VALIDATIONS,
-          preserveStatusSelection: true,
-        });
-        renderList();
-      } else {
-        alert('削除できませんでした');
-      }
-    } catch (e) {
-      alert('削除に失敗: ' + (e?.message || e));
-    }
-  };
-
-  const form = document.getElementById('task-form');
-  form.onsubmit = async (e) => {
-    e.preventDefault();
-    const payload = {
-      ステータス: denormalizeStatusLabel(fstat.value),
-      大分類: fmajor ? fmajor.value.trim() : '',
-      中分類: fminor ? fminor.value.trim() : '',
-      タスク: fttl.value.trim(),
-      担当者: fwho.value.trim(),
-      優先度: (fprio.value ?? '').trim(),
-      期限: fdue.value ? fdue.value : '',
-      備考: fnote.value
-    };
-
-    if (!payload.タスク) {
-      alert('タスクを入力してください。');
-      fttl.focus();
-      return;
-    }
-
-    try {
-      if (mode === 'create') {
-        const created = await api.add_task(payload);
-        const sanitized = sanitizeTaskRecord(created, TASKS.length);
-        if (sanitized) {
-          TASKS.push(sanitized);
-        }
-      } else {
-        const no = CURRENT_EDIT;
-        const updated = await api.update_task(no, payload);
-        const i = TASKS.findIndex(x => x.No === no);
-        if (i >= 0) {
-          const sanitized = sanitizeTaskRecord(updated, i);
-          if (sanitized) {
-            TASKS[i] = sanitized;
-          } else {
-            TASKS.splice(i, 1);
-          }
-        }
-      }
-      closeModal();
-      filterController?.updateData({
-        tasks: TASKS,
-        statuses: STATUSES,
-        validations: VALIDATIONS,
-        preserveStatusSelection: true,
-      });
+const taskModal = typeof createTaskModal === 'function'
+  ? createTaskModal({
+    apiAccessor: () => api,
+    getDataRefs: () => ({
+      statuses: STATUSES,
+      validations: VALIDATIONS,
+      priorityHelper,
+      get tasks() { return TASKS; },
+      set tasks(v) { TASKS = v; },
+    }),
+    onAfterSave: () => {
+      refreshFilterData();
       renderList();
-    } catch (err) {
-      alert('保存に失敗: ' + (err?.message || err));
-    }
-  };
+    },
+  })
+  : { openCreate: () => {}, openCreateChild: () => {}, openEdit: () => {}, closeModal: () => {} };
 
-  modal.classList.add('open');
-  modal.setAttribute('aria-hidden', 'false');
+function openCreate(defaults) {
+  const selected = SELECTED_ID ? findTask(SELECTED_ID) : null;
+  // 選択中のタスクがあれば、その配下に追加するのを既定にする
+  taskModal.openCreate({ parentId: selected ? selected.id : '', ...(defaults || {}) });
 }
-function closeModal() {
-  const modal = document.getElementById('modal');
-  modal.classList.remove('open');
-  modal.setAttribute('aria-hidden', 'true');
+
+function openEdit(no) {
+  taskModal.openEdit(no);
 }
 
 window.addEventListener('resize', scheduleHorizontalScrollbarUpdate);
