@@ -621,7 +621,7 @@ class TaskStore:
             [p for p in self.excel_path.parent.glob(pattern)],
             key=lambda p: p.stat().st_mtime,
         )
-        while len(backups) >= MAX_BACKUP_COUNT:
+        while len(backups) > MAX_BACKUP_COUNT:
             try:
                 backups[0].unlink()
                 backups.pop(0)

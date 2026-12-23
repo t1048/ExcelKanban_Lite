@@ -1,4 +1,5 @@
 import datetime as dt
+import os
 from pathlib import Path
 
 import pytest
@@ -79,3 +80,21 @@ def test_bootstrap_persists_ids_and_respects_local_changes(tmp_path):
     assert first_row_id in store._dirty_row_ids
     assert second_row_id in store._deleted_row_ids
     assert first_row_id == store._df.iloc[0][META_ID_COLUMN]
+
+
+def test_save_keeps_ten_backups(tmp_path):
+    excel_path = tmp_path / "board.xlsx"
+    _build_initial_workbook(excel_path, "Kanban")
+    store = TaskStore(excel_path, sheet_name="Kanban")
+
+    for i in range(10):
+        old_backup = tmp_path / f"board.bak_20240101_0000{i:02d}.xlsx"
+        old_backup.write_bytes(b"old")
+        os.utime(old_backup, (1_700_000_000 + i, 1_700_000_000 + i))
+
+    store.save_excel()
+
+    backups = sorted(p.name for p in tmp_path.glob("board.bak_*.xlsx"))
+    assert len(backups) == 10
+    assert "board.bak_20240101_000000.xlsx" not in backups
+    assert "board.bak_20240101_000001.xlsx" in backups
