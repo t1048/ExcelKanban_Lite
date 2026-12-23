@@ -126,3 +126,15 @@ def test_save_recreates_a_missing_file(shared):
     tasks = _tasks(path)
     assert set(tasks) == {"タスク1", "タスク2", "タスク3"}
     assert tasks["タスク1"]["ステータス"] == "完了"
+
+
+def test_blank_columns_can_be_edited_after_saving(shared):
+    path, a, _ = shared
+    a.move_task(1, "完了")
+    a.save_excel()
+    # 中分類・担当者・期限は、どの行も空欄のまま読み直されている
+    a.update_task(1, {"中分類": "企画", "担当者": "佐藤", "期限": "2026-12-25"})
+    a.save_excel()
+
+    task = _tasks(path)["タスク1"]
+    assert (task["中分類"], task["担当者"], task["期限"]) == ("企画", "佐藤", "2026-12-25")

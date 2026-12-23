@@ -202,7 +202,8 @@ class TaskStore:
 
                 extra_columns = [col for col in merged_df.columns if col not in TASK_COLUMNS]
                 ordered_columns = TASK_COLUMNS + extra_columns
-                merged_df = merged_df[ordered_columns]
+                # 全行が空欄の列は数値型や日付型と推定され、pandas 3 では文字を入力できなくなる
+                merged_df = merged_df[ordered_columns].astype(object)
                 self._column_order = ordered_columns
 
                 self._df = merged_df
