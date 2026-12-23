@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import os
 import shutil
 import threading
@@ -53,6 +54,7 @@ class TaskStore:
         self._last_loaded_mtime: Optional[float] = None
         self._dirty_row_ids: Set[str] = set()
         self._deleted_row_ids: Set[str] = set()
+        self._validations_dirty = False
         self._last_saved_snapshot: pd.DataFrame = pd.DataFrame(columns=self._df.columns)
         self.load_excel()
 
@@ -89,7 +91,8 @@ class TaskStore:
                     if not values:
                         continue
                     validations[column] = list(values)
-                self._validations = validations
+                if not self._validations_dirty:
+                    self._validations = validations
 
                 df = pd.read_excel(
                     self.excel_path,
@@ -121,7 +124,7 @@ class TaskStore:
 
                 had_meta_column = self._meta_id_column in df.columns
 
-                df = self._ensure_row_ids(df)
+                df = self._ensure_row_ids(df, deterministic=True)
                 persisted_mtime: Optional[float] = None
                 if not had_meta_column:
                     persisted_mtime = self._persist_row_ids_to_workbook(df)
@@ -199,7 +202,8 @@ class TaskStore:
 
                 extra_columns = [col for col in merged_df.columns if col not in TASK_COLUMNS]
                 ordered_columns = TASK_COLUMNS + extra_columns
-                merged_df = merged_df[ordered_columns]
+                # 全行が空欄の列は数値型や日付型と推定され、pandas 3 では文字を入力できなくなる
+                merged_df = merged_df[ordered_columns].astype(object)
                 self._column_order = ordered_columns
 
                 self._df = merged_df
@@ -242,13 +246,30 @@ class TaskStore:
             df[self._meta_id_column] = pd.NA
         return df
 
-    def _ensure_row_ids(self, df: pd.DataFrame) -> pd.DataFrame:
+    def _ensure_row_ids(self, df: pd.DataFrame, *, deterministic: bool = False) -> pd.DataFrame:
         df = self._ensure_meta_columns(df.copy())
+        seen_ids: Set[str] = set()
+        occurrences: Dict[str, int] = {}
         for idx, value in df[self._meta_id_column].items():
-            if value is None or (isinstance(value, str) and not value.strip()) or pd.isna(value):
-                df.at[idx, self._meta_id_column] = self._generate_row_id()
-            else:
-                df.at[idx, self._meta_id_column] = str(value).strip()
+            text = "" if value is None or pd.isna(value) else str(value).strip()
+            if not text or text in seen_ids:
+                if deterministic:
+                    # Excel で直接追加・複製された行は、内容から毎回同じ ID を作る。
+                    # 読み直すたびに ID が変わると、編集済みの行が別の行として重複するため。
+                    basis = repr([
+                        "" if pd.isna(df.at[idx, col]) else str(df.at[idx, col])
+                        for col in TASK_COLUMNS
+                    ])
+                    count = occurrences.get(basis, 0)
+                    occurrences[basis] = count + 1
+                    digest = hashlib.sha1(f"{basis}#{count}#{text}".encode("utf-8"))
+                    text = "x" + digest.hexdigest()[:24]
+                else:
+                    text = self._generate_row_id()
+                while text in seen_ids:
+                    text = self._generate_row_id()
+            seen_ids.add(text)
+            df.at[idx, self._meta_id_column] = text
         return df
 
     def _persist_row_ids_to_workbook(self, df: pd.DataFrame) -> Optional[float]:
@@ -484,6 +505,7 @@ class TaskStore:
             }
             merged.update(cleaned)
             self._validations = merged
+            self._validations_dirty = True
             if self._validations.get("ステータス"):
                 base = list(self._validations["ステータス"])
                 extras = [
@@ -630,6 +652,11 @@ class TaskStore:
 
     def save_excel(self) -> str:
         with self._lock:
+            if self.excel_path.exists():
+                # シート全体を書き直すため、直前に他の人が保存した内容を先に取り込む。
+                # 更新日時は共有フォルダによって粗いことがあるので、比較せず毎回読み直す。
+                self.load_excel()
+
             ts = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
             backup_path = self.excel_path.parent / (
                 f"{self.excel_path.stem}.bak_{ts}{self.excel_path.suffix}"
@@ -723,6 +750,7 @@ class TaskStore:
                 self._last_loaded_mtime = self._last_saved_mtime
                 self._dirty_row_ids.clear()
                 self._deleted_row_ids.clear()
+                self._validations_dirty = False
                 self._last_saved_snapshot = df.copy(deep=True)
                 self._df = df.copy()
             except Exception:
