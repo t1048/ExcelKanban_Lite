@@ -20,6 +20,18 @@
 
     const resolveApi = getSafeApi(apiAccessor);
 
+    // 保存時に他の人の変更が統合されると行番号 (No) もずれるため、画面を最新の状態に合わせる
+    async function refreshAfterSave(api) {
+      if (typeof api.get_state_snapshot !== 'function') return;
+      if (typeof global.__kanban_receive_update !== 'function') return;
+      try {
+        const payload = await api.get_state_snapshot();
+        if (payload) await global.__kanban_receive_update(payload);
+      } catch (err) {
+        console.warn('[excelSync] refresh after save failed:', err);
+      }
+    }
+
     async function handleSaveToExcel() {
       const api = resolveApi();
       if (!api || typeof api.save_excel !== 'function') {
@@ -27,7 +39,12 @@
         return;
       }
       try {
-        const result = await api.save_excel();
+        let result;
+        try {
+          result = await api.save_excel();
+        } finally {
+          await refreshAfterSave(api);
+        }
         const message = result ? `Excelへ保存しました\n${result}` : 'Excelへ保存しました';
         alert(message);
       } catch (err) {
